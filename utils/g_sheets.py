@@ -98,68 +98,55 @@ def get_student_info(student_name):#「特定の生徒1人だけの詳細情報�
     return {}
 
 #app.py
-@st.cache_data(ttl=600, show_spinner=False)
-def load_system_settings():
-    """
-    システム全体の基本設定（教室長名、校舎名、生徒IDプレフィックスなど）を読み込む。
-    シート上のすべての履歴を読み込み、最新の設定を構築して返します。
-    """
+@st.cache_data(ttl=3600, show_spinner=False)
+def _cached_load_system_settings():
     try:
-        gc = get_gc_client()
-        sh = gc.open_by_key(SPREADSHEET_ID)
-        try:
-            ws = sh.worksheet("設定_システム")
-        except:
-            return {} # シートがなければ空を返す
-            
-        records = ws.get_all_values()
-        
-        # データがヘッダー行（1行目）しかない、または空の場合は空を返す
-        if len(records) <= 1:
-            return {}
-            
-        # 全履歴を上から順番に読み込み、最新の状態で上書きしていく
-        manager_name = "教室長"
-        branches_dict = {} # 校舎ナンバーをキーにして、校舎名と頭文字を保存する辞書
-        
-        for row in records[1:]: # 2行目から最後までループ
-            if len(row) < 4:
-                continue # データが足りない行はスキップ
-                
-            num = str(row[0]).strip()
-            manager = str(row[1]).strip()
-            branch = str(row[2]).strip()
-            prefix = str(row[3]).strip()
-            
-            if manager:
-                manager_name = manager
-                
-            if num and branch:
-                # 同じ校舎ナンバーが後から出てきたら上書き（更新）される
-                branches_dict[num] = {"branch": branch, "prefix": prefix}
+        ws = get_worksheet("設定_システム")
+    except gspread.exceptions.WorksheetNotFound:
+        return {}
 
-        sorted_branches = []
-        for num in sorted(branches_dict.keys(), key=lambda x: int(x) if x.isdigit() else 999):
-            b_info = branches_dict[num]
-            sorted_branches.append(f"{b_info['branch']}:{b_info['prefix']}")
-            
-        combined_branches = ", ".join(sorted_branches)
-        
-        # 最初のプレフィックスを便宜上取得
-        first_prefix = ""
-        if sorted_branches:
-            first_prefix = branches_dict[list(sorted(branches_dict.keys(), key=lambda x: int(x) if x.isdigit() else 999))[0]]['prefix']
-                
-        settings = {
-            "教室長名": manager_name,
-            "メイン校舎名": combined_branches,
-            "生徒IDの頭文字": first_prefix 
-        }
-                
-        return settings
+    records = ws.get_all_values()
+    if len(records) <= 1:
+        return {}
+
+    manager_name = "教室長"
+    branches_dict = {}
+
+    for row in records[1:]:
+        if len(row) < 4:
+            continue
+        num = str(row[0]).strip()
+        manager = str(row[1]).strip()
+        branch = str(row[2]).strip()
+        prefix = str(row[3]).strip()
+
+        if manager:
+            manager_name = manager
+        if num and branch:
+            branches_dict[num] = {"branch": branch, "prefix": prefix}
+
+    sorted_nums = sorted(branches_dict.keys(), key=lambda x: int(x) if x.isdigit() else 999)
+    sorted_branches = [f"{branches_dict[n]['branch']}:{branches_dict[n]['prefix']}" for n in sorted_nums]
+    combined_branches = ", ".join(sorted_branches)
+    first_prefix = branches_dict[sorted_nums[0]]['prefix'] if sorted_nums else ""
+
+    return {
+        "教室長名": manager_name,
+        "メイン校舎名": combined_branches,
+        "生徒IDの頭文字": first_prefix
+    }
+
+def load_system_settings(raise_on_error=False):
+    """システム全体の基本設定を読み込む（APIエラー時はキャッシュせず安全に処理）"""
+    try:
+        return _cached_load_system_settings()
     except Exception as e:
         print(f"システム設定読み込みエラー: {e}")
+        if raise_on_error:
+            raise e
         return {}
+
+load_system_settings.clear = _cached_load_system_settings.clear
 
 def save_system_settings(manager_name, branch_name, id_prefix):
     """
