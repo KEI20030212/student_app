@@ -47,10 +47,27 @@ except Exception:
 # 🔒 初回セットアップ ＆ ログイン画面
 # --------------------------------------------------
 def login_screen():
-    settings = robust_api_call(load_system_settings, fallback_value={})
-    
-    # 🌟 もし「教室長名」が設定されていなければ、初回セットアップ画面を表示
-    if not settings or not settings.get("教室長名"):
+    # 🌟 エラー時は robust_api_call にリトライさせ、失敗したら専用フラグで判別する
+    settings = robust_api_call(
+        load_system_settings,
+        raise_on_error=True,
+        fallback_value={"__api_error__": True}
+    )
+
+    # 🛡️ 防御1：APIエラー時は絶対に初回セットアップ画面を出さない
+    if settings.get("__api_error__"):
+        st.markdown("<h1 style='text-align: center; color: #1E90FF;'>🌟 管理システムK-AI</h1>", unsafe_allow_html=True)
+        col1, col2, col3 = st.columns([1, 2, 1])
+        with col2:
+            st.error("📡 現在アクセスが集中しており、システム設定を読み込めませんでした。\n\n10〜30秒ほど待ってから、下のボタンを押して再読み込みしてください。")
+            if st.button("🔄 再読み込みする", type="primary", use_container_width=True):
+                load_system_settings.clear()
+                st.rerun()
+        return
+
+    # 🛡️ 防御2：初回セットアップは URL末尾に「?setup=1」を付けたとき＋未設定時のみ表示
+    is_setup_mode = (st.query_params.get("setup") == "1")
+    if is_setup_mode and (not settings or not settings.get("教室長名")):
         st.markdown("<h1 style='text-align: center; color: #FF4500;'>🚀 システム初回セットアップ</h1>", unsafe_allow_html=True)
         st.info("ようこそ！まずはこのシステムを利用する基本設定を行ってください。\n\n※複数校舎を管理する場合は「校舎2」「校舎3」も入力してください。（1校舎のみの場合は空欄でOKです）")
         
@@ -63,17 +80,14 @@ def login_screen():
                 st.divider()
                 st.markdown("### 🏢 校舎と生徒IDの設定")
                 
-                # 🌟 校舎1（必須）
                 c1_1, c1_2 = st.columns([2, 1])
                 setup_b1 = c1_1.text_input("🏫 メイン校舎名（必須）", placeholder="例：田端新町校")
                 setup_p1 = c1_2.text_input("🔑 ID頭文字（必須）", placeholder="例：t")
                 
-                # 🌟 校舎2（任意）
                 c2_1, c2_2 = st.columns([2, 1])
                 setup_b2 = c2_1.text_input("🏫 校舎2（任意）", placeholder="例：東十条駅前校")
                 setup_p2 = c2_2.text_input("🔑 ID頭文字（任意）", placeholder="例：h")
                 
-                # 🌟 校舎3（任意）
                 c3_1, c3_2 = st.columns([2, 1])
                 setup_b3 = c3_1.text_input("🏫 校舎3（任意）", placeholder="例：池上校")
                 setup_p3 = c3_2.text_input("🔑 ID頭文字（任意）", placeholder="例：i")
@@ -82,20 +96,17 @@ def login_screen():
                 
                 if submit_setup:
                     if setup_manager and setup_b1 and setup_p1:
-                        # 入力された校舎情報を「校舎名:頭文字」のカンマ区切りにまとめる
                         branches = [f"{setup_b1}:{setup_p1}"]
                         if setup_b2 and setup_p2: branches.append(f"{setup_b2}:{setup_p2}")
                         if setup_b3 and setup_p3: branches.append(f"{setup_b3}:{setup_p3}")
                         
-                        # まとめた文字列（例 "田端新町校:T, 東十条駅前校:H, 池上校:I"）を作る
                         combined_branches = ", ".join(branches)
                         
                         with st.spinner("スプレッドシートに設定を保存しています..."):
-                            # save_system_settings は (manager_name, branch_name, id_prefix) を受け取る仕様なので、
-                            # combined_branches を branch_name として保存し、prefix は一旦メインのものを渡す
                             success = robust_api_call(save_system_settings, setup_manager, combined_branches, setup_p1, fallback_value=False)
                             if success:
                                 st.success("✅ 設定が完了しました！自動的にログインします。")
+                                st.query_params.clear()
                                 st.session_state.update({
                                     'logged_in': True, 
                                     'role': 'admin', 
@@ -111,13 +122,13 @@ def login_screen():
                         st.warning("「教室長名」「メイン校舎名」「ID頭文字」は必ず入力してください。")
         return 
 
-    # 🌟 設定が完了している場合は、通常のログイン画面を表示
+    # 🌟 通常のログイン画面を表示
     st.markdown("<h1 style='text-align: center; color: #1E90FF;'>🌟 管理システムK-AI</h1>", unsafe_allow_html=True)
     
-    # 登録されている校舎を綺麗に表示
-    saved_branches = settings.get('メイン校舎名', '未設定')
-    display_text = " / ".join([b.split(':')[0] for b in saved_branches.split(', ')]) if ':' in saved_branches else saved_branches
-    st.markdown(f"<p style='text-align: center;'>登録校舎: <b>{display_text}</b></p>", unsafe_allow_html=True)
+    saved_branches = settings.get('メイン校舎名', '')
+    if saved_branches:
+        display_text = " / ".join([b.split(':')[0] for b in saved_branches.split(', ')]) if ':' in saved_branches else saved_branches
+        st.markdown(f"<p style='text-align: center;'>登録校舎: <b>{display_text}</b></p>", unsafe_allow_html=True)
     
     col1, col2, col3 = st.columns([1, 2, 1])
     with col2:
@@ -141,7 +152,9 @@ def login_screen():
                 else:
                     accounts = robust_api_call(get_all_accounts, fallback_value={})
 
-                    if username in accounts and str(accounts[username].get('パスワード')) == str(password):
+                    if not accounts:
+                        st.error("📡 アカウント情報の読み込みに失敗しました。少し時間をおいて再度お試しください。")
+                    elif username in accounts and str(accounts[username].get('パスワード')) == str(password):
                         st.session_state.update({
                             'logged_in': True, 
                             'role': accounts[username].get('権限', 'teacher'),
@@ -166,7 +179,6 @@ def main():
     sys_branch = st.session_state.get('sys_branch', '')
     branch_display = ""
     if sys_branch:
-        # 「田端新町校:T, 池上校:I」のようになっているデータを「田端新町校 / 池上校」に整形
         clean_names = [b.split(':')[0] for b in sys_branch.split(', ')]
         branch_display = f"【{' / '.join(clean_names)}】"
     
@@ -202,7 +214,6 @@ def main():
             "💰 財務・請求ダッシュボード"
         ])
     else:
-        # 👨‍🏫 一般講師専用
         menu_options.extend([
             "💴 自分の給与確認"
         ])
@@ -221,7 +232,7 @@ def main():
     elif page == "📝 授業・自習記録の入力 (出欠対応)": render_combined_input_page()
     elif page == "👤 生徒個別ポータル": render_student_portal_page()
     elif page == "💯 小テスト管理センター": render_quiz_management_page()
-    elif page == "🏫 教室・学習状況ダッシュボード":render_combined_dashboard_page()
+    elif page == "🏫 教室・学習状況ダッシュボード": render_combined_dashboard_page()
     elif page == "🎒 学校課題管理": render_school_homework_page()
     elif page == "📱 LINE用 学習レポート生成": render_line_report_page()
     elif page == "🔍 全生徒の過去ログ検索": render_search_page()
