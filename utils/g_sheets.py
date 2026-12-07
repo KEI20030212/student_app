@@ -1075,7 +1075,7 @@ def add_new_textbook(new_name):
         st.error(f"🚨 新規テキストの裏側でエラー発生: {e}")
         return False
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def get_textbook_master():
     """テキストと章、および単元名を取得する"""
     try:
@@ -1210,7 +1210,7 @@ def _update_student_master_row(student_name, hw_rate, motivation_rank):
     except Exception as e:
         print(f"生徒マスター更新エラー: {e}")
 
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def get_type_advice_dict():
     """
     「設定_生徒タイプ」シートから、タイプ名とアドバイス内容を取得する
@@ -1464,7 +1464,7 @@ def load_quiz_records():
         print(f"Error loading quiz records: {e}")
         return pd.DataFrame()
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=3600)
 def get_quiz_maker_sheets():
     gc = get_gc_client()
     sh = gc.open_by_key(SPREADSHEET_ID)
@@ -2145,7 +2145,7 @@ def move_student_to_inactive_sheet(student_id):
         return False, str(e)
 
 #school_homework.py
-@st.cache_data(ttl=60) # 短めのキャッシュでリアルタイム性を確保
+@st.cache_data(ttl=600) # 短めのキャッシュでリアルタイム性を確保
 def load_school_homework_data():
     """学校の課題データを全件取得（APIエラー対策版）"""
 
@@ -2326,7 +2326,7 @@ def get_textbook_page_master():
         print(f"テキスト情報一覧マスタ取得エラー: {e}")
         return {}
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=600)
 def load_school_work_logs():
     """学校ワーク進捗ログを全件取得"""
     gc = get_gc_client()
@@ -2493,7 +2493,7 @@ def save_parent_reply(date_str, student_id, student_name, teacher_name, reaction
     except:
         return False
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_parent_reply_data():
     """保護者からの返信・リアクション履歴をすべて取得する"""
     try:
@@ -2547,7 +2547,7 @@ def update_textbook_master_bulk(df_new):
         return False
 
 #my_salary.py
-@st.cache_data(ttl=600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def load_published_salary():
     """先生用のページで公開済みの給与データを読み込む"""
     try:
