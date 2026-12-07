@@ -103,7 +103,7 @@ def _cached_load_system_settings():
     gc = get_gc_client()
     sh = gc.open_by_key(SPREADSHEET_ID)
     try:
-        ws = get_worksheet("設定_システム")
+        ws = sh.worksheet("設定_システム")
     except gspread.exceptions.WorksheetNotFound:
         return {}
 
