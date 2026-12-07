@@ -100,6 +100,8 @@ def get_student_info(student_name):#「特定の生徒1人だけの詳細情報�
 #app.py
 @st.cache_data(ttl=3600, show_spinner=False)
 def _cached_load_system_settings():
+    gc = get_gc_client()
+    sh = gc.open_by_key(SPREADSHEET_ID)
     try:
         ws = get_worksheet("設定_システム")
     except gspread.exceptions.WorksheetNotFound:
