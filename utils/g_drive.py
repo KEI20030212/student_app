@@ -3,25 +3,214 @@
 import streamlit as st
 import json
 import base64
+import datetime
+import re
+import io
 import requests
+from concurrent.futures import ThreadPoolExecutor
 from google.oauth2.service_account import Credentials
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 
-# 🌟 NEW: config.py から大元フォルダIDとGASのURLを呼び出す
 from utils.config import GDRIVE_MAIN_FOLDER_ID, GDRIVE_GAS_WEBHOOK_URL
 
-# 削除機能を追加するため、readonlyを外してフルアクセス権限に変更します
-SCOPES = ['https://www.googleapis.com/auth/drive'] 
+SCOPES = ['https://www.googleapis.com/auth/drive']
+LIBRARY_ROOT_NAME = "00_教材クラウド書庫"
+
+
+def _get_credentials():
+    """サービスアカウントの認証情報を生成する"""
+    secret_dict = json.loads(st.secrets["gcp_service_account_json"])
+    return Credentials.from_service_account_info(secret_dict, scopes=SCOPES)
+
 
 def get_drive_service():
     """Google Drive APIに接続する"""
-    secret_dict = json.loads(st.secrets["gcp_service_account_json"])
-    creds = Credentials.from_service_account_info(secret_dict, scopes=SCOPES)
-    service = build('drive', 'v3', credentials=creds)
-    return service
+    creds = _get_credentials()
+    return build('drive', 'v3', credentials=creds)
+
+
+# ==========================================
+# 🚀 高速一括取得＆当日答案チェック用 関数群
+# ==========================================
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_all_student_folders_map():
+    """
+    大元フォルダ直下の全生徒フォルダを一括取得し、名前⇔IDの双方向マップを返す。
+    （生徒ループごとにDrive APIを叩くのを防ぎ、超高速化する）
+    """
+    by_name = {}
+    by_id = {}
+    try:
+        service = get_drive_service()
+        query = (
+            f"'{GDRIVE_MAIN_FOLDER_ID}' in parents "
+            "and mimeType='application/vnd.google-apps.folder' "
+            "and trashed=false"
+        )
+        page_token = None
+        while True:
+            results = service.files().list(
+                q=query,
+                spaces='drive',
+                fields='nextPageToken, files(id, name)',
+                pageSize=1000,
+                pageToken=page_token
+            ).execute()
+            for f in results.get('files', []):
+                fname = f.get('name', '')
+                fid = f.get('id', '')
+                if not fname or not fid:
+                    continue
+                if fname in ('gomi', LIBRARY_ROOT_NAME):
+                    continue
+                by_name[fname] = fid
+                by_id[fid] = fname
+            page_token = results.get('nextPageToken')
+            if not page_token:
+                break
+    except Exception as e:
+        print(f"生徒フォルダ一括取得エラー: {e}")
+
+    return {"by_name": by_name, "by_id": by_id}
+
+
+def resolve_student_folder_id(student_id, student_name, folder_map=None):
+    """キャッシュ済みマップから生徒フォルダIDを即時解決する（完全一致→ID前方一致）"""
+    if folder_map is None:
+        folder_map = get_all_student_folders_map()
+    by_name = folder_map.get("by_name", {})
+
+    sid = str(student_id).strip()
+    sname = str(student_name).strip()
+    exact_name = f"{sid}_{sname}"
+    if exact_name in by_name:
+        return by_name[exact_name]
+
+    # 生徒名のスペース差などを吸収するため、通常IDなら前方一致でフォールバック
+    if sid and sid.upper() not in ("TRIAL", "NEW", "NAN", "NONE", "未設定"):
+        prefix = f"{sid}_"
+        for fname, fid in by_name.items():
+            if fname.startswith(prefix):
+                return fid
+    return None
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def get_daily_uploaded_files_by_folder(date_str):
+    """
+    指定日（JST 00:00:00〜23:59:59）にDriveへ作成された全ファイルを1回のクエリで取得し、
+    生徒フォルダIDごとに振り分けて返す。
+    date_str: "YYYY/MM/DD" または "YYYY-MM-DD"
+    """
+    files_by_folder = {}
+    try:
+        folder_map = get_all_student_folders_map()
+        valid_folder_ids = folder_map.get("by_id", {})
+        if not valid_folder_ids:
+            return files_by_folder
+
+        iso_date = str(date_str).replace("/", "-").strip()
+        start_iso = f"{iso_date}T00:00:00+09:00"
+        end_iso = f"{iso_date}T23:59:59+09:00"
+
+        service = get_drive_service()
+        query = (
+            f"createdTime >= '{start_iso}' "
+            f"and createdTime <= '{end_iso}' "
+            "and mimeType != 'application/vnd.google-apps.folder' "
+            "and trashed = false"
+        )
+        page_token = None
+        while True:
+            results = service.files().list(
+                q=query,
+                spaces='drive',
+                fields='nextPageToken, files(id, name, parents, webViewLink, createdTime, thumbnailLink, mimeType)',
+                orderBy='createdTime asc',
+                pageSize=500,
+                pageToken=page_token
+            ).execute()
+            for f in results.get('files', []):
+                parents = f.get('parents', [])
+                for pid in parents:
+                    if pid in valid_folder_ids:
+                        files_by_folder.setdefault(pid, []).append({
+                            "id": f.get("id", ""),
+                            "name": f.get("name", ""),
+                            "webViewLink": f.get("webViewLink", ""),
+                            "createdTime": f.get("createdTime", ""),
+                            "thumbnailLink": f.get("thumbnailLink", ""),
+                            "mimeType": f.get("mimeType", "")
+                        })
+                        break
+            page_token = results.get('nextPageToken')
+            if not page_token:
+                break
+    except Exception as e:
+        print(f"当日アップロードファイル一括取得エラー: {e}")
+
+    return files_by_folder
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_thumbnails_batch(file_items_tuple, size=500):
+    """
+    (file_id, thumbnail_link) のタプル一覧から軽量サムネイルを並列取得する。
+    幅500px程度に抑えることで、氏名・点数の視認性と高速表示を両立する。
+    """
+    if not file_items_tuple:
+        return {}
+
+    thumb_bytes_map = {}
+    try:
+        creds = _get_credentials()
+        creds.refresh(Request())
+        headers = {"Authorization": f"Bearer {creds.token}"}
+
+        def _fetch_one(item):
+            fid, raw_url = item
+            if not raw_url:
+                return fid, None
+            # DriveのサムネイルURL末尾 (=s220 等) を指定サイズへ変更
+            url = re.sub(r'=s\d+$', f'=s{size}', raw_url)
+            try:
+                resp = requests.get(url, headers=headers, timeout=8)
+                if resp.status_code == 200 and resp.content:
+                    return fid, resp.content
+            except Exception as e:
+                print(f"サムネイル取得エラー ({fid}): {e}")
+            return fid, None
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            for fid, content in executor.map(_fetch_one, file_items_tuple):
+                if content:
+                    thumb_bytes_map[fid] = content
+    except Exception as e:
+        print(f"サムネイル一括取得エラー: {e}")
+
+    return thumb_bytes_map
+
+
+def clear_daily_drive_cache():
+    """当日答案チェック用のDriveキャッシュだけをピンポイントでクリアする"""
+    get_all_student_folders_map.clear()
+    get_daily_uploaded_files_by_folder.clear()
+    fetch_thumbnails_batch.clear()
+
+
+# ==========================================
+# 📁 既存機能（フォルダ取得・アップロード・削除）
+# ==========================================
 
 def get_student_folder_id(student_id, student_name):
-    """生徒専用のフォルダを探す（作成はせず検索のみ）"""
+    """生徒専用のフォルダを探す（キャッシュ優先→なければ直接検索）"""
+    cached_id = resolve_student_folder_id(student_id, student_name)
+    if cached_id:
+        return cached_id
+
     service = get_drive_service()
     folder_name = f"{student_id}_{student_name}"
     
@@ -33,9 +222,11 @@ def get_student_folder_id(student_id, student_name):
         return items[0]['id']
     return None
 
+
 def get_or_create_student_folder(student_id, student_name):
     """LINE送信用：フォルダIDを取得するラッパー関数"""
     return get_student_folder_id(student_id, student_name)
+
 
 def upload_image_to_drive(student_id, student_name, file_name, file_bytes, mime_type):
     """GAS（ウェブアプリ）を経由して画像をアップロードする"""
@@ -54,6 +245,7 @@ def upload_image_to_drive(student_id, student_name, file_name, file_bytes, mime_
         result = response.json()
         
         if result.get("success"):
+            get_daily_uploaded_files_by_folder.clear()
             return True, result.get("url")
         else:
             return False, result.get("error")
@@ -61,6 +253,7 @@ def upload_image_to_drive(student_id, student_name, file_name, file_bytes, mime_
     except Exception as e:
         print(f"Driveアップロードエラー: {e}")
         return False, str(e)
+
 
 def list_student_images(student_id, student_name):
     """生徒のフォルダ内の画像一覧を取得する"""
@@ -83,6 +276,7 @@ def list_student_images(student_id, student_name):
         print(f"画像リスト取得エラー: {e}")
         return []
 
+
 # ==========================================
 # 🗑️ 画像を「gomi」フォルダへ移動する関数群
 # ==========================================
@@ -96,7 +290,6 @@ def get_or_create_gomi_folder(service):
     if items:
         return items[0]['id']
     
-    # 存在しない場合は新規作成
     folder_metadata = {
         'name': 'gomi',
         'mimeType': 'application/vnd.google-apps.folder',
@@ -105,20 +298,16 @@ def get_or_create_gomi_folder(service):
     folder = service.files().create(body=folder_metadata, fields='id').execute()
     return folder.get('id')
 
+
 def delete_file_from_drive(file_id):
     """指定されたファイルIDの画像を元の生徒フォルダから除外し、「gomi」フォルダへ移動する"""
     try:
         service = get_drive_service()
-        
-        # 1. 「gomi」フォルダのIDを取得（なければ自動作成）
         gomi_folder_id = get_or_create_gomi_folder(service)
-        
-        # 2. 現在の画像が入っている親フォルダ（生徒フォルダ）のIDを特定する
         file_info = service.files().get(fileId=file_id, fields='parents').execute()
         previous_parents = ",".join(file_info.get('parents', []))
         
         if previous_parents:
-            # 3. 生徒フォルダから除外（removeParents）し、同時にgomiフォルダへ追加（addParents）
             service.files().update(
                 fileId=file_id,
                 addParents=gomi_folder_id,
@@ -126,33 +315,29 @@ def delete_file_from_drive(file_id):
                 fields='id, parents'
             ).execute()
         else:
-            # 万が一、すでに親フォルダを失っている場合はgomiフォルダに直接紐付ける
             service.files().update(
                 fileId=file_id,
                 addParents=gomi_folder_id,
                 fields='id, parents'
             ).execute()
-            
+
+        get_daily_uploaded_files_by_folder.clear()
         return True
         
     except Exception as e:
         print(f"Drive画像移動（gomi）エラー: {e}")
-        
-        # API制限や予期せぬエラー時のセーフティネットとしてゴミ箱移動を試みる
         try:
             service.files().update(fileId=file_id, body={'trashed': True}).execute()
+            get_daily_uploaded_files_by_folder.clear()
             return True
         except Exception as e2:
             print(f"Drive画像ゴミ箱移動エラー: {e2}")
             return False
-        
+
+
 # ==========================================
 # 📚 クラウド教材書庫（Library）用 関数群
 # ==========================================
-import io
-from googleapiclient.http import MediaIoBaseUpload
-
-LIBRARY_ROOT_NAME = "00_教材クラウド書庫"
 
 def get_or_create_folder(service, parent_id, folder_name):
     """指定した親フォルダの中に、特定の名前のフォルダがあるか探し、なければ作成する"""
@@ -171,6 +356,7 @@ def get_or_create_folder(service, parent_id, folder_name):
     folder = service.files().create(body=folder_metadata, fields='id').execute()
     return folder.get('id')
 
+
 def upload_library_file(category_name, sub_category_name, chapter_name, file_name, file_bytes, mime_type):
     """
     書庫にPDFをアップロードする（GAS経由版・容量エラー回避）
@@ -178,8 +364,6 @@ def upload_library_file(category_name, sub_category_name, chapter_name, file_nam
     """
     try:
         service = get_drive_service()
-        
-        # --- Python側でフォルダツリー（階層）だけを作成・準備する ---
         root_lib_id = get_or_create_folder(service, GDRIVE_MAIN_FOLDER_ID, LIBRARY_ROOT_NAME)
         cat_id = get_or_create_folder(service, root_lib_id, category_name)
         sub_cat_id = get_or_create_folder(service, cat_id, sub_category_name)
@@ -189,16 +373,12 @@ def upload_library_file(category_name, sub_category_name, chapter_name, file_nam
             chap_id = get_or_create_folder(service, sub_cat_id, str(chapter_name).strip())
             parent_for_file = chap_id
             
-        # --- PDFファイルのアップロードはGASにお任せする ---
         b64_data = base64.b64encode(file_bytes).decode('utf-8')
-        
-        # 既存のGASアプリに「このフォルダ(parent_for_file)に、このファイルを入れてね」とお願いする
         payload = {
             "targetFolderId": parent_for_file,  
             "fileName": file_name,
             "mimeType": mime_type,
             "fileData": b64_data,
-            # 既存GASの仕様に合わせるためのダミーデータ
             "studentId": "LIBRARY",
             "studentName": "LIBRARY"
         }
@@ -215,6 +395,7 @@ def upload_library_file(category_name, sub_category_name, chapter_name, file_nam
         print(f"書庫アップロードエラー(GAS経由): {e}")
         return False, str(e)
 
+
 def list_library_folders(category_name, sub_category_name):
     """指定したテキスト（サブカテゴリ）配下にある「章・回」のフォルダ一覧を取得する"""
     try:
@@ -223,7 +404,6 @@ def list_library_folders(category_name, sub_category_name):
         cat_id = get_or_create_folder(service, root_lib_id, category_name)
         sub_cat_id = get_or_create_folder(service, cat_id, sub_category_name)
         
-        # フォルダのみを検索
         query = f"'{sub_cat_id}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false"
         results = service.files().list(q=query, spaces='drive', fields='files(id, name)', orderBy='name').execute()
         
@@ -231,6 +411,7 @@ def list_library_folders(category_name, sub_category_name):
     except Exception as e:
         print(f"フォルダ一覧取得エラー: {e}")
         return []
+
 
 def list_library_files(category_name, sub_category_name, chapter_name=None):
     """指定した場所のPDF一覧を取得する（ファイルのみ）"""
@@ -244,7 +425,6 @@ def list_library_files(category_name, sub_category_name, chapter_name=None):
         if chapter_name and str(chapter_name).strip() != "" and chapter_name != "-- 直下のファイル --":
             parent_for_file = get_or_create_folder(service, sub_cat_id, chapter_name)
         
-        # フォルダ「以外（PDFや画像）」を検索
         query = f"'{parent_for_file}' in parents and mimeType!='application/vnd.google-apps.folder' and trashed=false"
         results = service.files().list(
             q=query, 
@@ -258,9 +438,7 @@ def list_library_files(category_name, sub_category_name, chapter_name=None):
         print(f"書庫ファイル取得エラー: {e}")
         return []
 
-# ==========================================
-# 🗑️ 書庫ファイルの削除（GAS経由でgomiフォルダへ移動）
-# ==========================================
+
 def delete_library_file(file_id):
     """GASに「このファイルを削除（gomiへ移動）して」とお願いする"""
     try:
