@@ -98,12 +98,45 @@ def resolve_student_folder_id(student_id, student_name, folder_map=None):
     return None
 
 
+def _extract_date_from_filename(filename):
+    """
+    ファイル名から YYYYMMDD / YYYY-MM-DD / YYYY_MM_DD 形式の日付を抽出し、
+    "YYYY-MM-DD" 形式で返す。日付がない・無効な日付の場合は None を返す。
+    """
+    if not filename:
+        return None
+    m = re.search(
+        r'(?<!\d)(20\d{2})[-_/]?(0[1-9]|1[0-2])[-_/]?(0[1-9]|[12]\d|3[01])(?!\d)',
+        str(filename)
+    )
+    if not m:
+        return None
+    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    try:
+        return datetime.date(y, mo, d).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def _get_jst_date_str(iso_str):
+    """DriveのUTC ISO時刻を日本時間の YYYY-MM-DD に変換する"""
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        jst = datetime.timezone(datetime.timedelta(hours=9))
+        return dt.astimezone(jst).strftime("%Y-%m-%d")
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=120, show_spinner=False)
 def get_daily_uploaded_files_by_folder(date_str):
     """
-    指定日（JST 00:00:00〜23:59:59）にDriveへ作成された全ファイルを1回のクエリで取得し、
+    指定日（YYYY/MM/DD または YYYY-MM-DD）に該当するファイルを1回のクエリで取得し、
     生徒フォルダIDごとに振り分けて返す。
-    date_str: "YYYY/MM/DD" または "YYYY-MM-DD"
+    - ファイル名に日付（20261212 / 2026-12-12 / 2026_12_12）がある場合は、その日付を優先する
+    - ファイル名に日付がない場合は、Driveのアップロード日（JST）で判定する
     """
     files_by_folder = {}
     try:
@@ -113,16 +146,25 @@ def get_daily_uploaded_files_by_folder(date_str):
             return files_by_folder
 
         iso_date = str(date_str).replace("/", "-").strip()
+        compact_date = iso_date.replace("-", "")
+        underscore_date = iso_date.replace("-", "_")
+
         start_iso = f"{iso_date}T00:00:00+09:00"
         end_iso = f"{iso_date}T23:59:59+09:00"
 
         service = get_drive_service()
         query = (
-            f"createdTime >= '{start_iso}' "
-            f"and createdTime <= '{end_iso}' "
+            "("
+            f"(createdTime >= '{start_iso}' and createdTime <= '{end_iso}') "
+            f"or name contains '{compact_date}' "
+            f"or name contains '{iso_date}' "
+            f"or name contains '{underscore_date}'"
+            ") "
             "and mimeType != 'application/vnd.google-apps.folder' "
             "and trashed = false"
         )
+
+        seen_file_ids = set()
         page_token = None
         while True:
             results = service.files().list(
@@ -134,14 +176,28 @@ def get_daily_uploaded_files_by_folder(date_str):
                 pageToken=page_token
             ).execute()
             for f in results.get('files', []):
+                fid = f.get("id", "")
+                if not fid or fid in seen_file_ids:
+                    continue
+
+                fname = f.get("name", "")
+                created_time = f.get("createdTime", "")
+
+                # ファイル名に日付があればそれを採用、なければアップロード日(JST)を採用
+                file_date = _extract_date_from_filename(fname)
+                effective_date = file_date if file_date else _get_jst_date_str(created_time)
+                if effective_date != iso_date:
+                    continue
+
                 parents = f.get('parents', [])
                 for pid in parents:
                     if pid in valid_folder_ids:
+                        seen_file_ids.add(fid)
                         files_by_folder.setdefault(pid, []).append({
-                            "id": f.get("id", ""),
-                            "name": f.get("name", ""),
+                            "id": fid,
+                            "name": fname,
                             "webViewLink": f.get("webViewLink", ""),
-                            "createdTime": f.get("createdTime", ""),
+                            "createdTime": created_time,
                             "thumbnailLink": f.get("thumbnailLink", ""),
                             "mimeType": f.get("mimeType", "")
                         })
@@ -213,11 +269,11 @@ def get_student_folder_id(student_id, student_name):
 
     service = get_drive_service()
     folder_name = f"{student_id}_{student_name}"
-    
+
     query = f"'{GDRIVE_MAIN_FOLDER_ID}' in parents and name='{folder_name}' and mimeType='application/vnd.google-apps.folder' and trashed=false"
     results = service.files().list(q=query, spaces='drive', fields='files(id, name)').execute()
     items = results.get('files', [])
-    
+
     if items:
         return items[0]['id']
     return None
@@ -232,7 +288,7 @@ def upload_image_to_drive(student_id, student_name, file_name, file_bytes, mime_
     """GAS（ウェブアプリ）を経由して画像をアップロードする"""
     try:
         b64_data = base64.b64encode(file_bytes).decode('utf-8')
-        
+
         payload = {
             "studentId": student_id,
             "studentName": student_name,
@@ -240,16 +296,16 @@ def upload_image_to_drive(student_id, student_name, file_name, file_bytes, mime_
             "mimeType": mime_type,
             "fileData": b64_data
         }
-        
+
         response = requests.post(GDRIVE_GAS_WEBHOOK_URL, json=payload)
         result = response.json()
-        
+
         if result.get("success"):
             get_daily_uploaded_files_by_folder.clear()
             return True, result.get("url")
         else:
             return False, result.get("error")
-            
+
     except Exception as e:
         print(f"Driveアップロードエラー: {e}")
         return False, str(e)
@@ -261,16 +317,16 @@ def list_student_images(student_id, student_name):
         student_folder_id = get_student_folder_id(student_id, student_name)
         if not student_folder_id:
             return []
-            
+
         service = get_drive_service()
         query = f"'{student_folder_id}' in parents and trashed=false"
         results = service.files().list(
-            q=query, 
-            spaces='drive', 
+            q=query,
+            spaces='drive',
             fields='files(id, name, webViewLink, createdTime, thumbnailLink)',
             orderBy='createdTime desc'
         ).execute()
-        
+
         return results.get('files', [])
     except Exception as e:
         print(f"画像リスト取得エラー: {e}")
@@ -286,10 +342,10 @@ def get_or_create_gomi_folder(service):
     query = f"'{GDRIVE_MAIN_FOLDER_ID}' in parents and name='gomi' and mimeType='application/vnd.google-apps.folder' and trashed=false"
     results = service.files().list(q=query, spaces='drive', fields='files(id, name)').execute()
     items = results.get('files', [])
-    
+
     if items:
         return items[0]['id']
-    
+
     folder_metadata = {
         'name': 'gomi',
         'mimeType': 'application/vnd.google-apps.folder',
@@ -306,7 +362,7 @@ def delete_file_from_drive(file_id):
         gomi_folder_id = get_or_create_gomi_folder(service)
         file_info = service.files().get(fileId=file_id, fields='parents').execute()
         previous_parents = ",".join(file_info.get('parents', []))
-        
+
         if previous_parents:
             service.files().update(
                 fileId=file_id,
@@ -323,7 +379,7 @@ def delete_file_from_drive(file_id):
 
         get_daily_uploaded_files_by_folder.clear()
         return True
-        
+
     except Exception as e:
         print(f"Drive画像移動（gomi）エラー: {e}")
         try:
@@ -344,10 +400,10 @@ def get_or_create_folder(service, parent_id, folder_name):
     query = f"'{parent_id}' in parents and name='{folder_name}' and mimeType='application/vnd.google-apps.folder' and trashed=false"
     results = service.files().list(q=query, spaces='drive', fields='files(id, name)').execute()
     items = results.get('files', [])
-    
+
     if items:
         return items[0]['id']
-    
+
     folder_metadata = {
         'name': folder_name,
         'mimeType': 'application/vnd.google-apps.folder',
@@ -367,30 +423,30 @@ def upload_library_file(category_name, sub_category_name, chapter_name, file_nam
         root_lib_id = get_or_create_folder(service, GDRIVE_MAIN_FOLDER_ID, LIBRARY_ROOT_NAME)
         cat_id = get_or_create_folder(service, root_lib_id, category_name)
         sub_cat_id = get_or_create_folder(service, cat_id, sub_category_name)
-        
+
         parent_for_file = sub_cat_id
         if chapter_name and str(chapter_name).strip() != "":
             chap_id = get_or_create_folder(service, sub_cat_id, str(chapter_name).strip())
             parent_for_file = chap_id
-            
+
         b64_data = base64.b64encode(file_bytes).decode('utf-8')
         payload = {
-            "targetFolderId": parent_for_file,  
+            "targetFolderId": parent_for_file,
             "fileName": file_name,
             "mimeType": mime_type,
             "fileData": b64_data,
             "studentId": "LIBRARY",
             "studentName": "LIBRARY"
         }
-        
+
         response = requests.post(GDRIVE_GAS_WEBHOOK_URL, json=payload)
         result = response.json()
-        
+
         if result.get("success"):
             return True, result.get("url")
         else:
             return False, result.get("error")
-            
+
     except Exception as e:
         print(f"書庫アップロードエラー(GAS経由): {e}")
         return False, str(e)
@@ -403,10 +459,10 @@ def list_library_folders(category_name, sub_category_name):
         root_lib_id = get_or_create_folder(service, GDRIVE_MAIN_FOLDER_ID, LIBRARY_ROOT_NAME)
         cat_id = get_or_create_folder(service, root_lib_id, category_name)
         sub_cat_id = get_or_create_folder(service, cat_id, sub_category_name)
-        
+
         query = f"'{sub_cat_id}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false"
         results = service.files().list(q=query, spaces='drive', fields='files(id, name)', orderBy='name').execute()
-        
+
         return [f['name'] for f in results.get('files', [])]
     except Exception as e:
         print(f"フォルダ一覧取得エラー: {e}")
@@ -420,19 +476,19 @@ def list_library_files(category_name, sub_category_name, chapter_name=None):
         root_lib_id = get_or_create_folder(service, GDRIVE_MAIN_FOLDER_ID, LIBRARY_ROOT_NAME)
         cat_id = get_or_create_folder(service, root_lib_id, category_name)
         sub_cat_id = get_or_create_folder(service, cat_id, sub_category_name)
-        
+
         parent_for_file = sub_cat_id
         if chapter_name and str(chapter_name).strip() != "" and chapter_name != "-- 直下のファイル --":
             parent_for_file = get_or_create_folder(service, sub_cat_id, chapter_name)
-        
+
         query = f"'{parent_for_file}' in parents and mimeType!='application/vnd.google-apps.folder' and trashed=false"
         results = service.files().list(
-            q=query, 
-            spaces='drive', 
+            q=query,
+            spaces='drive',
             fields='files(id, name, webViewLink)',
             orderBy='name'
         ).execute()
-        
+
         return results.get('files', [])
     except Exception as e:
         print(f"書庫ファイル取得エラー: {e}")
@@ -446,15 +502,15 @@ def delete_library_file(file_id):
             "action": "deleteFile",
             "fileId": file_id
         }
-        
+
         response = requests.post(GDRIVE_GAS_WEBHOOK_URL, json=payload)
         result = response.json()
-        
+
         if result.get("success"):
             return True, "削除成功"
         else:
             return False, result.get("error")
-            
+
     except Exception as e:
         print(f"ファイル削除エラー(GAS経由): {e}")
         return False, str(e)
