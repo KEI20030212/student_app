@@ -197,13 +197,13 @@ def main():
         "🏫 教室・学習状況ダッシュボード",
         "👤 生徒個別ポータル",
         "💯 小テスト管理センター",
+        "📱 LINE用 学習レポート生成",
         "🔍 全生徒の過去ログ検索",
         "🎒 学校課題管理",
     ]
 
     if st.session_state['role'] in ['admin', 'sub_admin', 'owner', 'am', 'head_teacher']:
         menu_options.extend([
-            "📱 LINE用 学習レポート生成",
             "📚 テキストマスタ管理"
         ])
 
