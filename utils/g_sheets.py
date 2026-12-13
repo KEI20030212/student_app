@@ -2778,32 +2778,91 @@ def load_instructor_master():
         print(f"講師マスタ読み込みエラー: {e}")
         return pd.DataFrame(columns=["講師名", "1:1単価", "1:2単価", "1:3単価", "交通費", "役職手当"])
 
+def _sanitize_cell_value(val):
+    """NaN や NumPy型を Google Sheets API に安全に渡せる Python 標準型へ変換する"""
+    import pandas as pd
+    if val is None or pd.isna(val):
+        return ""
+    if hasattr(val, "item"):
+        val = val.item()
+    if isinstance(val, float) and (val != val or val in (float("inf"), float("-inf"))):
+        return ""
+    return val
+
 def update_instructor_master(df_updated):
-    """
-    画面上で編集されたデータフレームを「講師マスタ」シートに全体上書き保存する
-    """
+    """画面上で編集されたデータフレームを「講師マスタ」シートに安全に上書き保存する"""
+    import pandas as pd
+    import streamlit as st
+
+    if df_updated is None or not isinstance(df_updated, pd.DataFrame) or df_updated.empty:
+        print("講師マスタ更新中止: 空のデータフレームでは上書きしません。")
+        return False
+
     try:
+        headers = [str(c) for c in df_updated.columns.tolist()]
+        rows = [
+            [_sanitize_cell_value(v) for v in row]
+            for row in df_updated.values.tolist()
+        ]
+        data_to_write = [headers] + rows
+
         gc = get_gc_client()
         sh = gc.open_by_key(SPREADSHEET_ID)
         ws = sh.worksheet("講師マスタ")
-        
-        # 1. 今シートにある古いデータを一旦まっさらにクリアする
-        ws.clear()
-        
-        # 2. DataFrameをスプレッドシートに書き込める形（リストのリスト）に変換する
-        # （1行目にヘッダー、2行目以降にデータが入る形になります）
-        data_to_write = [df_updated.columns.tolist()] + df_updated.values.tolist()
-        
-        # 3. A1セルを起点にして、新しいデータを一気にドーンと書き込む
-        # ※もしここでエラーが出る場合は、 gspreadのバージョンに合わせて ws.update('A1', data_to_write) に変更してみてください。
-        ws.update(data_to_write, 'A1') 
-        
-        # 4. Streamlitのキャッシュをクリアして、次回から最新状態が読み込まれるようにする
-        import streamlit as st
+
+        old_row_count = len(ws.get_all_values())
+        ws.update(range_name='A1', values=data_to_write, value_input_option='USER_ENTERED')
+
+        # 書き込み成功後、行が減っていた場合のみ余った下段をクリア
+        new_row_count = len(data_to_write)
+        if old_row_count > new_row_count:
+            ws.batch_clear([f"A{new_row_count + 1}:ZZ{old_row_count}"])
+
         st.cache_data.clear()
-        
+        return True
     except Exception as e:
         print(f"講師マスタ更新エラー: {e}")
+        return False
+
+def append_instructor_master(instructor_name):
+    """新規アカウント作成用：既存データを一切消さず「講師マスタ」の末尾に1行だけ追記する"""
+    import streamlit as st
+
+    try:
+        target_name = str(instructor_name).strip()
+        if not target_name:
+            return False
+
+        gc = get_gc_client()
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet("講師マスタ")
+
+        headers = [str(h).strip() for h in ws.row_values(1)]
+        if "講師名" not in headers:
+            print("講師マスタ追記中止: 1行目に「講師名」列が見つかりません。")
+            return False
+
+        name_col_idx = headers.index("講師名") + 1
+        existing_names = [str(n).strip() for n in ws.col_values(name_col_idx)[1:]]
+        if target_name in existing_names:
+            return True
+
+        default_values = {
+            "講師名": target_name,
+            "1:1単価": 1875,
+            "1:2単価": 1950,
+            "1:3単価": 2100,
+            "交通費": 0,
+            "役職手当": 0,
+        }
+        new_row = [default_values.get(col, "") for col in headers]
+        ws.append_row(new_row, value_input_option="USER_ENTERED")
+
+        st.cache_data.clear()
+        return True
+    except Exception as e:
+        print(f"講師マスタ追記エラー: {e}")
+        return False
 
 def publish_salary_data(year_month, df_summary):
     """計算済みの給与データを「公開給与」シートに保存（上書き）する"""
