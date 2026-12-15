@@ -3,6 +3,7 @@
 import streamlit as st
 import datetime
 import re
+import time
 import pandas as pd
 from utils.g_sheets import (
     get_all_logs,
@@ -12,6 +13,7 @@ from utils.g_sheets import (
     update_sent_flag,
     get_quiz_master_dict,
     get_all_accounts,
+    get_student_master,
     load_system_settings
 )
 from utils.g_drive import (
@@ -21,6 +23,10 @@ from utils.g_drive import (
     fetch_thumbnails_batch,
     delete_file_from_drive,
     clear_daily_drive_cache
+)
+from utils.line_api import (
+    get_line_tokens_map,
+    send_line_push_message
 )
 from utils.api_guard import robust_api_call
 
@@ -43,9 +49,14 @@ def cached_load_hw_records():
     df = robust_api_call(load_school_homework_data, fallback_value=pd.DataFrame())
     return df.copy() if not df.empty else df
 
+def cached_get_student_master():
+    df = robust_api_call(get_student_master, fallback_value=pd.DataFrame())
+    return df.copy() if not df.empty else df
+
 def cached_get_quiz_master():
     return robust_api_call(get_quiz_master_dict, fallback_value={})
 
+# --- 連続コマ整形ヘルパー ---
 def _split_continuous_skip_logs(df):
     """通常レポート行と、連続コマ自動生成行（報告書省略）を分離する"""
     if df.empty:
@@ -102,6 +113,7 @@ def _resolve_display_period(row, student_cont_logs):
 
     return period
 
+# --- 各種ヘルパー ---
 def _format_jst_time(iso_str):
     """DriveのUTC ISO時刻を日本時間 HH:MM 表記へ変換する"""
     try:
@@ -128,6 +140,29 @@ def _find_folder_by_student_name(student_name, folder_map):
         elif _normalize_name(fname) == target_norm:
             return fid, "自習"
     return None, "自習"
+
+def _get_student_line_ids(df_students, student_id):
+    """生徒マスタから該当生徒の LINEユーザーID リストを取得する（カンマ・改行区切りで複数対応）"""
+    if df_students.empty or '生徒ID' not in df_students.columns:
+        return []
+    line_col = None
+    for col in ['LINEユーザーID', 'LINE_ID', 'LINE ID', 'line_user_id', 'LINEユーザーId']:
+        if col in df_students.columns:
+            line_col = col
+            break
+    if not line_col:
+        return []
+
+    matched = df_students[df_students['生徒ID'].astype(str).str.strip() == str(student_id).strip()]
+    if matched.empty:
+        return []
+
+    raw_val = matched.iloc[0].get(line_col, '')
+    if pd.isna(raw_val) or str(raw_val).strip() in ("", "nan", "None", "-"):
+        return []
+
+    parts = str(raw_val).replace("、", ",").replace("\n", ",").split(",")
+    return [p.strip() for p in parts if p.strip().startswith("U") and len(p.strip()) >= 20]
 
 def _get_quiz_mode_label(row):
     """小テスト行から「実施形態」列の値（自習・1コマ目など）を取得する"""
@@ -195,9 +230,134 @@ def _render_photo_card(f_info, thumb_map, key_prefix):
                 else:
                     st.error("移動に失敗しました。")
 
+def _build_student_line_message(bucket_name, student_id, student_name, daily_logs, cont_logs,
+                                daily_quizzes, quiz_master, id_col, aud, admin_name):
+    """1生徒分のLINE授業報告メッセージを生成する"""
+    student_classes = daily_logs[daily_logs[id_col].astype(str) == student_id]
+    student_cont_logs = cont_logs[cont_logs[id_col].astype(str) == student_id] if not cont_logs.empty else pd.DataFrame()
+    class_sections = []
+    advice_sections = []
+    hw_sections = []
+    parent_msg_sections = []
+    bring_sections = []
+    is_myetore_used = False
+
+    for _, row in student_classes.iterrows():
+        teacher = row.get("担当講師", "（未入力）")
+        subject = row.get("科目", "（未入力）")
+        period = _resolve_display_period(row, student_cont_logs)
+
+        text_name = str(row.get("テキスト", "")).strip()
+        if text_name == "nan":
+            text_name = ""
+        end_page = str(row.get("終了ページ", "")).strip()
+        if end_page == "nan":
+            end_page = ""
+
+        if "Myeトレ" in text_name:
+            is_myetore_used = True
+
+        if end_page:
+            progress = "\n " + end_page.replace("\n", "\n ") if "\n" in end_page else end_page
+        elif text_name:
+            progress = f"{text_name}"
+        else:
+            progress = "（未入力）"
+
+        concentration = row.get("集中力", "")
+        reaction = row.get("ミスへの反応", "")
+        attitude = f"集中力: {concentration} / ミスへの反応: {reaction}" if concentration or reaction else "（未入力）"
+
+        hw_reason = str(row.get("未達成の理由", "")).strip()
+        hw_fix = str(row.get("本日の修正策", "")).strip()
+        hw_status_line = (
+            f"\n・宿題状況：未達成（理由: {hw_reason.replace('その他: ','')} ➡ 対策: {hw_fix.replace('その他: ','')}）"
+            if (hw_reason and hw_reason != "nan") or (hw_fix and hw_fix != "nan") else ""
+        )
+
+        advice = str(row.get("授業アドバイス", row.get("アドバイス", ""))).strip()
+        parent_msg = str(row.get("保護者への連絡", "")).strip()
+
+        bring = str(row.get("次回の持ち物", "")).strip()
+        if bring and bring != "nan":
+            bring_sections.append(f"・{bring}（{subject}）")
+
+        next_hw_pages = str(row.get("次回の宿題ページ数", "")).strip()
+        if next_hw_pages in ("nan", "-"):
+            next_hw_pages = ""
+        hw_content = f"{next_hw_pages}" if next_hw_pages else ""
+
+        prefix = "🎨 【体験内容】" if bucket_name == "体験授業" else "📅 【授業内容】"
+        class_text = f"{prefix}（{period} / {subject} / 担当：{teacher}）\n・進捗：{progress}\n・様子：{attitude}{hw_status_line}"
+        class_sections.append(class_text)
+
+        if advice and advice not in ("nan", ""):
+            advice_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{advice}")
+        if parent_msg and parent_msg not in ("nan", ""):
+            parent_msg_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{parent_msg}")
+        if hw_content:
+            hw_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{hw_content}")
+
+    classes_text = "\n\n".join(class_sections)
+    bring_text = "🎒 【次回の持ち物】\n" + "\n".join(bring_sections) + "\n\n" if bring_sections else ""
+    hw_text = "📘 【次回の宿題】\n" + "\n\n".join(hw_sections) + "\n\n" if hw_sections else ""
+
+    quiz_text = "小テストは実施していません"
+    drive_url_line = ""
+    quiz_results_list = []
+
+    if not daily_quizzes.empty and '名前' in daily_quizzes.columns:
+        student_quizzes = daily_quizzes[daily_quizzes['名前'].apply(_normalize_name) == _normalize_name(student_name)]
+        if not student_quizzes.empty:
+            for _, row in student_quizzes.iterrows():
+                t_name = str(row.get('テキスト', '不明')).strip()
+                chap_raw = row.get('単元', '不明')
+                score = row.get('点数', '不明')
+                try:
+                    chap = str(int(float(chap_raw)))
+                except Exception:
+                    chap = str(chap_raw).strip()
+                    if chap.endswith('.0'):
+                        chap = chap[:-2]
+                full_marks = 100
+                for key_in_dict, data_in_dict in quiz_master.items():
+                    if t_name in key_in_dict:
+                        full_marks = data_in_dict.get("full_marks", 100)
+                        break
+                if isinstance(full_marks, float) and full_marks.is_integer():
+                    full_marks = int(full_marks)
+                quiz_results_list.append(f"【{t_name} {chap}】: {score}/{full_marks}点")
+
+            folder_id = aud.get("folder_id")
+            if folder_id:
+                drive_url_line = f"📂 【本日の答案確認URL】\nhttps://drive.google.com/drive/folders/{folder_id}\n\n"
+
+    if is_myetore_used:
+        quiz_results_list.append("Myeトレの該当範囲をご確認ください")
+    if quiz_results_list:
+        quiz_text = "\n・".join(quiz_results_list)
+
+    if bucket_name == "体験授業":
+        advices_block = "🗣️ 【本日の輝いていた点】\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
+        msgs_block = "📢 【今後の課題・ご提案】\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
+        return (
+            f"保護者様\n\n本日は {student_name} さんの「体験授業」にお越しいただき、ありがとうございました！\n\n"
+            f"{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n"
+            f"{drive_url_line}{bring_text}{advices_block}{msgs_block}引き続きよろしくお願いいたします。\n{admin_name}"
+        )
+    else:
+        advices_block = "🗣️ 【アドバイス(褒めた点など)】\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
+        msgs_block = "📢 【ご連絡事項】\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
+        return (
+            f"保護者様\n\nお世話になっております。本日の {student_name} さんの授業報告です。\n\n"
+            f"{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n"
+            f"{drive_url_line}{bring_text}{hw_text}{advices_block}{msgs_block}よろしくお願いいたします。\n{admin_name}"
+        )
+
+
 # --- メイン描画関数 ---
 def render_report_generation_tab(can_use_report):
-    st.write("授業日を選択するだけで、**校舎ごと**に全生徒のレポートを自動生成します✨")
+    st.write("授業日を選択するだけで、**校舎ごと**に全生徒のレポートを自動生成し、LINE連携済みの保護者へそのまま自動送信できます✨")
     
     selected_date = st.date_input("📅 授業日を選択", datetime.date.today(), key="report_target_date")
     date_str = selected_date.strftime("%Y/%m/%d")
@@ -208,7 +368,9 @@ def render_report_generation_tab(can_use_report):
         df_all_logs = cached_get_all_logs()
         df_all_quizzes = cached_load_quiz_records()
         df_hw = cached_load_hw_records() 
+        df_students = cached_get_student_master()
         quiz_master = cached_get_quiz_master()
+        line_tokens_map = get_line_tokens_map()
         
         settings = robust_api_call(load_system_settings, fallback_value={})
         sys_branch = settings.get("メイン校舎名", "")
@@ -245,7 +407,6 @@ def render_report_generation_tab(can_use_report):
         else:
             daily_quizzes = pd.DataFrame()
 
-        # 🌟 Drive全生徒フォルダ＆当日ファイルを一括取得（APIコール最大2回で超軽量）
         folder_map = robust_api_call(get_all_student_folders_map, fallback_value={"by_name": {}, "by_id": {}})
         daily_files_by_folder = robust_api_call(get_daily_uploaded_files_by_folder, date_str, fallback_value={})
 
@@ -262,10 +423,10 @@ def render_report_generation_tab(can_use_report):
     )
 
     # ==========================================================
-    # 📸 当日答案写真の自動照合（授業実施＋授業外の自習実施＋誤保存）
+    # 📸 当日答案写真の自動照合（授業実施＋自習実施＋誤保存）
     # ==========================================================
-    audit_map = {}          # student_id(str) -> audit dict（授業あり生徒）
-    extra_quiz_audits = []  # 授業ログなし＋小テスト記録あり（自習等）の生徒
+    audit_map = {}
+    extra_quiz_audits = []
     expected_folder_ids = set()
     lesson_student_names_norm = set()
 
@@ -275,7 +436,6 @@ def render_report_generation_tab(can_use_report):
     ok_count = 0
     self_study_ok_count = 0
 
-    # 1. 本日授業がある生徒を照合
     for s in target_students:
         s_name = str(s.get(name_col, "不明")).strip()
         s_id = str(s.get(id_col, "未設定")).strip()
@@ -327,7 +487,6 @@ def render_report_generation_tab(can_use_report):
             "status": status
         }
 
-    # 2. 🌟 本日授業ログはないが、小テスト記録がある生徒（実施形態＝自習など）を照合
     if not daily_quizzes.empty and '名前' in daily_quizzes.columns:
         seen_extra_norms = set()
         for raw_q_name in daily_quizzes['名前'].dropna().unique():
@@ -375,7 +534,6 @@ def render_report_generation_tab(can_use_report):
                 "status": status
             })
 
-    # 3. 🌟 本日授業ログも小テスト記録（自習含む）もないフォルダへの保存だけを「誤保存疑い」として検知
     stray_uploads = []
     for fid, flist in daily_files_by_folder.items():
         if fid not in expected_folder_ids and flist:
@@ -429,7 +587,6 @@ def render_report_generation_tab(can_use_report):
             if no_quiz_students:
                 st.caption(f"💡 授業あり・小テスト記録なし（答案確認URL未添付）：{', '.join(no_quiz_students)}")
 
-            # 🌟 サムネイル一括確認エリア（授業＋自習＋誤保存すべてを1回で並列取得）
             all_audits = list(audit_map.values()) + extra_quiz_audits
             all_files_for_thumb = []
             for st_item in stray_uploads:
@@ -447,7 +604,6 @@ def render_report_generation_tab(can_use_report):
                 ):
                     thumb_map = fetch_thumbnails_batch(tuple(all_files_for_thumb), size=500)
 
-                    # 1. まず記録なしフォルダへの保存を最上部に表示
                     for st_idx, st_item in enumerate(stray_uploads):
                         st.markdown(f"##### 🚨 記録なしフォルダへの保存（取り違え・入力漏れ疑い）：`{st_item['folder_name']}` （{len(st_item['files'])}枚）")
                         cols = st.columns(min(4, max(1, len(st_item['files']))))
@@ -456,7 +612,6 @@ def render_report_generation_tab(can_use_report):
                                 _render_photo_card(f_info, thumb_map, f"stray_{st_idx}_{f_idx}")
                         st.divider()
 
-                    # 2. 当日生徒（授業＆自習）を「異常あり（超過→漏れ）→ 正常（授業→自習）」順で一覧表示
                     priority_order = {"excess": 0, "missing": 1, "ok": 2, "myetore": 3, "no_quiz": 4}
                     students_with_photos = [a for a in all_audits if a["drive_count"] > 0]
                     students_with_photos.sort(
@@ -490,7 +645,7 @@ def render_report_generation_tab(can_use_report):
     sent_id_list = robust_api_call(get_sent_list, date_str, fallback_value=[])
 
     # ==========================================================
-    # 🏫 校舎別 LINEレポート生成エリア
+    # 🏫 校舎別 LINEレポート生成 ＆ 公式LINE自動送信エリア
     # ==========================================================
     branch_dict = {}
     if sys_branch:
@@ -532,125 +687,102 @@ def render_report_generation_tab(can_use_report):
                 st.caption("対象の生徒はいません。")
                 continue
 
-            for s_idx, student_info in enumerate(students):
+            # この校舎タブの公式LINEトークン有無を確認
+            has_branch_token = bucket_name in line_tokens_map
+
+            # 各生徒のレポートデータとLINE連携状態を事前組み立て
+            prepared_items = []
+            for student_info in students:
                 student_id = str(student_info.get(id_col, "未設定")).strip()
                 student_name = str(student_info.get(name_col, "不明")).strip()
                 aud = audit_map.get(student_id, {})
+                line_ids = _get_student_line_ids(df_students, student_id)
+                is_already_sent = student_id in sent_id_list
+                line_message = _build_student_line_message(
+                    bucket_name, student_id, student_name, daily_logs, cont_logs,
+                    daily_quizzes, quiz_master, id_col, aud, admin_name
+                )
+                prepared_items.append({
+                    "student_id": student_id,
+                    "student_name": student_name,
+                    "aud": aud,
+                    "line_ids": line_ids,
+                    "is_already_sent": is_already_sent,
+                    "line_message": line_message
+                })
 
-                student_classes = daily_logs[daily_logs[id_col].astype(str) == student_id]
-                student_cont_logs = cont_logs[cont_logs[id_col].astype(str) == student_id] if not cont_logs.empty else pd.DataFrame()
-                class_sections = []; advice_sections = []; hw_sections = []; parent_msg_sections = []; bring_sections = []
-                
-                is_myetore_used = False 
+            # ----------------------------------------------------------
+            # 🚀 校舎別 一括自動送信バー（トークン設定済みの校舎タブに表示）
+            # ----------------------------------------------------------
+            if can_use_report and has_branch_token:
+                linked_unsent = [x for x in prepared_items if x["line_ids"] and not x["is_already_sent"]]
+                safe_targets = [x for x in linked_unsent if x["aud"].get("status") != "missing"]
+                skipped_missing = [x for x in linked_unsent if x["aud"].get("status") == "missing"]
 
-                for _, row in student_classes.iterrows():
-                    teacher = row.get("担当講師", "（未入力）")
-                    subject = row.get("科目", "（未入力）")
-                    period = _resolve_display_period(row, student_cont_logs)
-                    
-                    text_name = str(row.get("テキスト", "")).strip()
-                    if text_name == "nan": text_name = ""
-                    end_page = str(row.get("終了ページ", "")).strip()
-                    if end_page == "nan": end_page = ""
-                    
-                    if "Myeトレ" in text_name: 
-                        is_myetore_used = True
-                    
-                    if end_page:
-                        progress = "\n " + end_page.replace("\n", "\n ") if "\n" in end_page else end_page
-                    elif text_name:
-                        progress = f"{text_name}"
-                    else:
-                        progress = "（未入力）"
-                    
-                    concentration = row.get("集中力", "")
-                    reaction = row.get("ミスへの反応", "")
-                    attitude = f"集中力: {concentration} / ミスへの反応: {reaction}" if concentration or reaction else "（未入力）"
+                with st.container(border=True):
+                    b_col1, b_col2 = st.columns([2.6, 1.4], vertical_alignment="center")
+                    with b_col1:
+                        linked_total = sum(1 for x in prepared_items if x["line_ids"])
+                        st.markdown(
+                            f"**📲 {bucket_name} 公式LINE自動送信** "
+                            f"（連携済: **{linked_total}/{len(prepared_items)}名** ／ 未送信: **{len(linked_unsent)}名**）"
+                        )
+                        if skipped_missing:
+                            miss_names = "、".join([x["student_name"] for x in skipped_missing])
+                            st.caption(f"🛡️ 安全ガード：写真不足の **{miss_names}** は一括送信の対象外です（写真保存後に送信してください）。")
+                    with b_col2:
+                        if safe_targets:
+                            with st.popover(f"🚀 未送信 {len(safe_targets)}名へ一括送信", use_container_width=True):
+                                target_names = "、".join([x["student_name"] for x in safe_targets])
+                                st.warning(
+                                    f"**{bucket_name}** の公式LINEから、以下の **{len(safe_targets)}名** へ授業報告を一括送信します。\n\n"
+                                    f"{target_names}"
+                                )
+                                if st.button(
+                                    f"✅ {len(safe_targets)}名への一括送信を実行する",
+                                    key=f"bulk_line_send_{date_str}_{bucket_name}",
+                                    type="primary",
+                                    use_container_width=True
+                                ):
+                                    progress_bar = st.progress(0, text="公式LINEへ送信中...")
+                                    ok_names = []
+                                    ng_logs = []
+                                    for idx_t, item in enumerate(safe_targets):
+                                        sid = item["student_id"]
+                                        sname = item["student_name"]
+                                        body_key = f"line_body_{date_str}_{sid}"
+                                        msg_to_send = st.session_state.get(body_key, item["line_message"])
+                                        ok, detail = send_line_push_message(bucket_name, item["line_ids"], msg_to_send)
+                                        if ok:
+                                            robust_api_call(update_sent_flag, date_str, sid, True)
+                                            ok_names.append(sname)
+                                        else:
+                                            ng_logs.append(f"{sname}: {detail}")
+                                        progress_bar.progress((idx_t + 1) / len(safe_targets), text=f"送信中... ({idx_t + 1}/{len(safe_targets)})")
 
-                    hw_reason = str(row.get("未達成の理由", "")).strip()
-                    hw_fix = str(row.get("本日の修正策", "")).strip()
-                    hw_status_line = f"\n・宿題状況：未達成（理由: {hw_reason.replace('その他: ','')} ➡ 対策: {hw_fix.replace('その他: ','')}）" if (hw_reason and hw_reason != "nan") or (hw_fix and hw_fix != "nan") else ""
-                    
-                    advice = str(row.get("授業アドバイス", row.get("アドバイス", ""))).strip()
-                    parent_msg = str(row.get("保護者への連絡", "")).strip()
-                    
-                    bring = str(row.get("次回の持ち物", "")).strip()
-                    if bring and bring != "nan": bring_sections.append(f"・{bring}（{subject}）")
-                    
-                    next_hw_pages = str(row.get("次回の宿題ページ数", "")).strip()
-                    if next_hw_pages == "nan" or next_hw_pages == "-": next_hw_pages = ""
+                                    if ok_names:
+                                        st.success(f"✅ {len(ok_names)}名の保護者へLINE送信しました！（{'、'.join(ok_names)}）")
+                                    if ng_logs:
+                                        st.error("一部の送信に失敗しました:\n" + "\n".join(ng_logs))
+                                    time.sleep(1.5)
+                                    st.rerun()
+                        else:
+                            st.button("🚀 一括送信対象なし", disabled=True, key=f"bulk_none_{date_str}_{bucket_name}", use_container_width=True)
+            elif can_use_report and bucket_name not in ("体験授業", "その他"):
+                st.caption(f"💡 Secrets の `[LINE_TOKENS]` に `{bucket_name}` のチャネルアクセストークンを設定すると、ここから公式LINEへ自動送信できます。")
 
-                    hw_content = ""
-                    if next_hw_pages: hw_content = f"{next_hw_pages}"
-
-                    prefix = "🎨 【体験内容】" if bucket_name == "体験授業" else "📅 【授業内容】"
-                    class_text = f"{prefix}（{period} / {subject} / 担当：{teacher}）\n・進捗：{progress}\n・様子：{attitude}{hw_status_line}"
-                    class_sections.append(class_text)
-
-                    if advice and advice != "nan" and advice != "": 
-                        advice_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{advice}")
-                    if parent_msg and parent_msg != "nan" and parent_msg != "": 
-                        parent_msg_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{parent_msg}")
-                    if hw_content: 
-                        hw_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{hw_content}")
-
-                classes_text = "\n\n".join(class_sections)
-                bring_text = f"🎒 【次回の持ち物】\n" + "\n".join(bring_sections) + "\n\n" if bring_sections else ""
-                hw_text = f"📘 【次回の宿題】\n" + "\n\n".join(hw_sections) + "\n\n" if hw_sections else ""
-
-                quiz_text = "小テストは実施していません"
-                drive_url_line = ""
-                quiz_results_list = []
-                
-                if not daily_quizzes.empty and '名前' in daily_quizzes.columns:
-                    student_quizzes = daily_quizzes[daily_quizzes['名前'].apply(_normalize_name) == _normalize_name(student_name)]
-                    if not student_quizzes.empty:
-                        quiz_results_list = []
-                        for _, row in student_quizzes.iterrows():
-                            t_name_raw = row.get('テキスト', '不明')
-                            chap_raw = row.get('単元', '不明')
-                            score = row.get('点数', '不明')
-                            t_name = str(t_name_raw).strip()
-                            
-                            try:
-                                chap = str(int(float(chap_raw)))
-                            except Exception:
-                                chap = str(chap_raw).strip()
-                                if chap.endswith('.0'):
-                                    chap = chap[:-2]
-                            
-                            full_marks = 100 
-                            for key_in_dict, data_in_dict in quiz_master.items():
-                                if t_name in key_in_dict:
-                                    full_marks = data_in_dict.get("full_marks", 100)
-                                    break 
-                            if isinstance(full_marks, float) and full_marks.is_integer():
-                                full_marks = int(full_marks)
-                                
-                            quiz_results_list.append(f"【{t_name} {chap}】: {score}/{full_marks}点")
-
-                        folder_id = aud.get("folder_id")
-                        if folder_id:
-                            drive_url_line = f"📂 【本日の答案確認URL】\nhttps://drive.google.com/drive/folders/{folder_id}\n\n"
-
-                if is_myetore_used:
-                    quiz_results_list.append("Myeトレの該当範囲をご確認ください")
-                    
-                if quiz_results_list:
-                    quiz_text = "\n・".join(quiz_results_list)
-
-                if bucket_name == "体験授業":
-                    advices_block = f"🗣️ 【本日の輝いていた点】\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
-                    msgs_block = f"📢 【今後の課題・ご提案】\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
-                    line_message = f"保護者様\n\n本日は {student_name} さんの「体験授業」にお越しいただき、ありがとうございました！\n\n{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n{drive_url_line}{bring_text}{advices_block}{msgs_block}引き続きよろしくお願いいたします。\n{admin_name}"
-                else:
-                    advices_block = f"🗣️ 【アドバイス(褒めた点など)】\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
-                    msgs_block = f"📢 【ご連絡事項】\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
-                    line_message = f"保護者様\n\nお世話になっております。本日の {student_name} さんの授業報告です。\n\n{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n{drive_url_line}{bring_text}{hw_text}{advices_block}{msgs_block}よろしくお願いいたします。\n{admin_name}"
+            # ----------------------------------------------------------
+            # 👤 生徒ごとのレポートカード
+            # ----------------------------------------------------------
+            for s_idx, item in enumerate(prepared_items):
+                student_id = item["student_id"]
+                student_name = item["student_name"]
+                aud = item["aud"]
+                line_ids = item["line_ids"]
+                is_already_sent = item["is_already_sent"]
+                line_message = item["line_message"]
 
                 checkbox_key = f"sent_{date_str}_{student_id}"
-                is_already_sent = student_id in sent_id_list
-                
                 c_check, c_exp = st.columns([1, 9])
                 check_val = c_check.checkbox("送済", value=is_already_sent, key=checkbox_key)
                 if check_val != is_already_sent:
@@ -667,8 +799,67 @@ def render_report_generation_tab(can_use_report):
                 else:
                     photo_badge = ""
 
+                link_badge = " ［📲 LINE連携済］" if line_ids else " ［📋 コピペ用］"
                 label_suffix = " ［✅ 送信完了］" if check_val else ""
+
                 with c_exp:
-                    with st.expander(f"👤 {student_name}{photo_badge}{label_suffix}", expanded=False):
-                        st.code(line_message, language="text")
-                        st.caption("👆 コピーしてLINEへペースト！")
+                    with st.expander(f"👤 {student_name}{link_badge}{photo_badge}{label_suffix}", expanded=False):
+                        # 送信先校舎の決定（体験授業・その他は手動選択可能）
+                        send_branch = bucket_name
+                        if not has_branch_token and line_tokens_map and line_ids:
+                            send_branch = st.selectbox(
+                                "送信元の公式LINEアカウント",
+                                list(line_tokens_map.keys()),
+                                key=f"line_branch_sel_{date_str}_{student_id}"
+                            )
+
+                        can_api_send = bool(can_use_report and line_ids and (send_branch in line_tokens_map))
+
+                        if can_api_send:
+                            body_key = f"line_body_{date_str}_{student_id}"
+                            edited_message = st.text_area(
+                                f"📝 送信メッセージ（送信元：{send_branch} ／ 送信先：{len(line_ids)}宛先・ここで手直し可能）",
+                                value=line_message,
+                                height=280,
+                                key=body_key
+                            )
+
+                            if st_status == "missing":
+                                st.warning("⚠️ 小テストの答案写真が不足しています。Driveへ保存してから送信することをおすすめします。")
+
+                            if check_val:
+                                with st.popover("🔁 送信済み（もう一度LINE送信する）", use_container_width=True):
+                                    st.warning(f"{student_name} さんの保護者には既に送信済みです。再送信しますか？")
+                                    if st.button("再送信を実行する", key=f"btn_line_resend_{date_str}_{student_id}", type="primary", use_container_width=True):
+                                        with st.spinner("公式LINEへ再送信中..."):
+                                            ok, detail = send_line_push_message(send_branch, line_ids, edited_message)
+                                        if ok:
+                                            st.success(detail)
+                                            time.sleep(1.2)
+                                            st.rerun()
+                                        else:
+                                            st.error(detail)
+                            else:
+                                if st.button(
+                                    f"📲 {send_branch}の公式LINEから自動送信する",
+                                    key=f"btn_line_send_{date_str}_{student_id}",
+                                    type="primary",
+                                    use_container_width=True
+                                ):
+                                    with st.spinner("公式LINEへ送信中..."):
+                                        ok, detail = send_line_push_message(send_branch, line_ids, edited_message)
+                                    if ok:
+                                        robust_api_call(update_sent_flag, date_str, student_id, True)
+                                        st.success(detail)
+                                        time.sleep(1.2)
+                                        st.rerun()
+                                    else:
+                                        st.error(detail)
+
+                            with st.expander("📋 手動コピー用テキストを表示", expanded=False):
+                                st.code(edited_message, language="text")
+                        else:
+                            if not line_ids:
+                                st.caption("💡 生徒マスタの「LINEユーザーID」が未登録のため、従来のコピー枠を表示しています。")
+                            st.code(line_message, language="text")
+                            st.caption("👆 コピーしてLINEへペースト！")
