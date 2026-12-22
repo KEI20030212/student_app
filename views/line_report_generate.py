@@ -29,6 +29,17 @@ from utils.line_api import (
     send_line_push_message
 )
 from utils.api_guard import robust_api_call
+from utils.report_guard import (
+    REPORT_HEADING_ADVICE,
+    REPORT_HEADING_PARENT,
+    REPORT_HEADING_TRIAL_ADVICE,
+    REPORT_HEADING_TRIAL_PARENT,
+    format_concentration_for_parent,
+    format_reaction_for_parent,
+    format_hw_reason_for_parent,
+    format_hw_fix_for_parent,
+    get_parent_care_note,
+)
 
 TIME_SLOTS = [
     "Aコマ目 (9:30~11:00)", "Bコマ目 (11:10~12:40)",
@@ -264,16 +275,26 @@ def _build_student_line_message(bucket_name, student_id, student_name, daily_log
         else:
             progress = "（未入力）"
 
-        concentration = row.get("集中力", "")
-        reaction = row.get("ミスへの反応", "")
-        attitude = f"集中力: {concentration} / ミスへの反応: {reaction}" if concentration or reaction else "（未入力）"
+        # 🛡️ プルダウン4項目を保護者向け表現へ自動変換（シートの集計値はそのまま）
+        concentration = format_concentration_for_parent(row.get("集中力", ""))
+        reaction = format_reaction_for_parent(row.get("ミスへの反応", ""))
+        if concentration or reaction:
+            conc_disp = concentration if concentration else "（未入力）"
+            reac_disp = reaction if reaction else "（未入力）"
+            attitude = f"集中力: {conc_disp} / ミスへの反応: {reac_disp}"
+        else:
+            attitude = "（未入力）"
 
-        hw_reason = str(row.get("未達成の理由", "")).strip()
-        hw_fix = str(row.get("本日の修正策", "")).strip()
-        hw_status_line = (
-            f"\n・宿題状況：未達成（理由: {hw_reason.replace('その他: ','')} ➡ 対策: {hw_fix.replace('その他: ','')}）"
-            if (hw_reason and hw_reason != "nan") or (hw_fix and hw_fix != "nan") else ""
-        )
+        hw_reason = format_hw_reason_for_parent(row.get("未達成の理由", ""))
+        hw_fix = format_hw_fix_for_parent(row.get("本日の修正策", ""))
+        if hw_reason and hw_fix:
+            hw_status_line = f"\n・宿題状況：未達成（理由: {hw_reason} ➡ 対策: {hw_fix}）"
+        elif hw_reason:
+            hw_status_line = f"\n・宿題状況：未達成（理由: {hw_reason}）"
+        elif hw_fix:
+            hw_status_line = f"\n・宿題状況：未達成（対策: {hw_fix}）"
+        else:
+            hw_status_line = ""
 
         advice = str(row.get("授業アドバイス", row.get("アドバイス", ""))).strip()
         parent_msg = str(row.get("保護者への連絡", "")).strip()
@@ -291,12 +312,13 @@ def _build_student_line_message(bucket_name, student_id, student_name, daily_log
         class_text = f"{prefix}（{period} / {subject} / 担当：{teacher}）\n・進捗：{progress}\n・様子：{attitude}{hw_status_line}"
         class_sections.append(class_text)
 
-        if advice and advice not in ("nan", ""):
-            advice_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{advice}")
-        if parent_msg and parent_msg not in ("nan", ""):
-            parent_msg_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{parent_msg}")
+        author_label = f"{teacher}先生より" if bucket_name == "体験授業" else f"{subject} {teacher}先生より"
+        if advice and advice not in ("nan", "", "-"):
+            advice_sections.append(f"《{author_label}》\n{advice}")
+        if parent_msg and parent_msg not in ("nan", "", "-"):
+            parent_msg_sections.append(f"《{author_label}》\n{parent_msg}")
         if hw_content:
-            hw_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{hw_content}")
+            hw_sections.append(f"《{author_label}》\n{hw_content}")
 
     classes_text = "\n\n".join(class_sections)
     bring_text = "🎒 【次回の持ち物】\n" + "\n".join(bring_sections) + "\n\n" if bring_sections else ""
@@ -338,16 +360,16 @@ def _build_student_line_message(bucket_name, student_id, student_name, daily_log
         quiz_text = "\n・".join(quiz_results_list)
 
     if bucket_name == "体験授業":
-        advices_block = "🗣️ 【本日の輝いていた点】\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
-        msgs_block = "📢 【今後の課題・ご提案】\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
+        advices_block = f"{REPORT_HEADING_TRIAL_ADVICE}\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
+        msgs_block = f"{REPORT_HEADING_TRIAL_PARENT}\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
         return (
             f"保護者様\n\n本日は {student_name} さんの「体験授業」にお越しいただき、ありがとうございました！\n\n"
             f"{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n"
             f"{drive_url_line}{bring_text}{advices_block}{msgs_block}引き続きよろしくお願いいたします。\n{admin_name}"
         )
     else:
-        advices_block = "🗣️ 【アドバイス(褒めた点など)】\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
-        msgs_block = "📢 【ご連絡事項】\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
+        advices_block = f"{REPORT_HEADING_ADVICE}\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
+        msgs_block = f"{REPORT_HEADING_PARENT}\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
         return (
             f"保護者様\n\nお世話になっております。本日の {student_name} さんの授業報告です。\n\n"
             f"{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n"
@@ -698,6 +720,7 @@ def render_report_generation_tab(can_use_report):
                 aud = audit_map.get(student_id, {})
                 line_ids = _get_student_line_ids(df_students, student_id)
                 is_already_sent = student_id in sent_id_list
+                care_note = get_parent_care_note(df_students, student_id=student_id, student_name=student_name)
                 line_message = _build_student_line_message(
                     bucket_name, student_id, student_name, daily_logs, cont_logs,
                     daily_quizzes, quiz_master, id_col, aud, admin_name
@@ -708,6 +731,7 @@ def render_report_generation_tab(can_use_report):
                     "aud": aud,
                     "line_ids": line_ids,
                     "is_already_sent": is_already_sent,
+                    "care_note": care_note,
                     "line_message": line_message
                 })
 
@@ -718,6 +742,7 @@ def render_report_generation_tab(can_use_report):
                 linked_unsent = [x for x in prepared_items if x["line_ids"] and not x["is_already_sent"]]
                 safe_targets = [x for x in linked_unsent if x["aud"].get("status") != "missing"]
                 skipped_missing = [x for x in linked_unsent if x["aud"].get("status") == "missing"]
+                care_targets = [x for x in safe_targets if x["care_note"]]
 
                 with st.container(border=True):
                     b_col1, b_col2 = st.columns([2.6, 1.4], vertical_alignment="center")
@@ -730,6 +755,9 @@ def render_report_generation_tab(can_use_report):
                         if skipped_missing:
                             miss_names = "、".join([x["student_name"] for x in skipped_missing])
                             st.caption(f"🛡️ 安全ガード：写真不足の **{miss_names}** は一括送信の対象外です（写真保存後に送信してください）。")
+                        if care_targets:
+                            care_names = "、".join([x["student_name"] for x in care_targets])
+                            st.caption(f"🚨 配慮メモあり：**{care_names}**（一括送信前に各カードのメモ・表現をご確認ください）")
                     with b_col2:
                         if safe_targets:
                             with st.popover(f"🚀 未送信 {len(safe_targets)}名へ一括送信", use_container_width=True):
@@ -780,6 +808,7 @@ def render_report_generation_tab(can_use_report):
                 aud = item["aud"]
                 line_ids = item["line_ids"]
                 is_already_sent = item["is_already_sent"]
+                care_note = item["care_note"]
                 line_message = item["line_message"]
 
                 checkbox_key = f"sent_{date_str}_{student_id}"
@@ -799,11 +828,15 @@ def render_report_generation_tab(can_use_report):
                 else:
                     photo_badge = ""
 
+                care_badge = " ［🚨 配慮メモ］" if care_note else ""
                 link_badge = " ［📲 LINE連携済］" if line_ids else " ［📋 コピペ用］"
                 label_suffix = " ［✅ 送信完了］" if check_val else ""
 
                 with c_exp:
-                    with st.expander(f"👤 {student_name}{link_badge}{photo_badge}{label_suffix}", expanded=False):
+                    with st.expander(f"👤 {student_name}{link_badge}{photo_badge}{care_badge}{label_suffix}", expanded=False):
+                        if care_note:
+                            st.error(f"🚨 **【保護者配慮メモ（送信前確認・非公開）】**\n\n{care_note}")
+
                         # 送信先校舎の決定（体験授業・その他は手動選択可能）
                         send_branch = bucket_name
                         if not has_branch_token and line_tokens_map and line_ids:

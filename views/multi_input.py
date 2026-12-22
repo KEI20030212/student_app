@@ -27,6 +27,16 @@ from utils.calc_logic import (
     calculate_motivation_rank
 )
 from utils.api_guard import robust_api_call
+from utils.report_guard import (
+    REPHRASE_GUIDE_MARKDOWN,
+    REPORT_HEADING_ADVICE,
+    REPORT_HEADING_PARENT,
+    REPORT_HEADING_TRIAL_ADVICE,
+    REPORT_HEADING_TRIAL_PARENT,
+    get_parent_care_note,
+    combine_split_sections,
+    evaluate_split_report_quality,
+)
 
 # --- 🚀 キャッシュ関数群 ---
 def cached_get_student_master():
@@ -53,7 +63,7 @@ def cached_get_all_logs():
     df = robust_api_call(get_all_logs, fallback_value=pd.DataFrame())
     return df.copy() if not df.empty else df
 
-# 🌟 5万文字エラー対策＋連続コマチェック(next_cont_)を追加
+# 🌟 案B（5枠分割）キー＋体験授業キー＋連続コマ(next_cont_)＋警告確認(warn_ack_)
 DRAFT_PREFIXES = (
     "class_date_", "class_type_", 
     "sb_", "sel_student_", "new_name_", "att_", "late_", "sub_", "texts_", "new_usage_text_", 
@@ -61,7 +71,8 @@ DRAFT_PREFIXES = (
     "num_q_", "q_name_", "q_chap_", "q_score_", "w_",
     "cont_", "hw_forgot_", "done_start_", "done_end_", "conc_", "reac_", "hw_texts_", "new_hw_text_", 
     "n_start_", "n_end_", "hw_unit_", "advc_", "p_msg_", "next_h_", "d_s_", "d_e_", "n_s_", "n_e_", "hw_ranges_num_",
-    "hw_reason_", "hw_fix_", "bring_", "num_sw_", "sw_text_", "sw_s_", "sw_e_", "next_cont_"
+    "hw_reason_", "hw_fix_", "bring_", "num_sw_", "sw_text_", "sw_s_", "sw_e_", "next_cont_", "warn_ack_",
+    "adv_topic_", "adv_tip_", "adv_hw_", "p_done_", "p_plan_"
 )
 
 ATT_CONTINUOUS_AUTO = "出席（連続コマ・報告書省略）"
@@ -123,6 +134,66 @@ def _build_continuous_next_row(date_str, student_id, name, teacher_name,
         reaction="-",
         next_bring=""
     )
+
+def _render_slot_warnings(slot, warnings: list[str], title: str = ""):
+    """指定コンテナ（各入力欄のすぐ上）に警告リストを描画する"""
+    if not warnings:
+        return
+    with slot:
+        if title:
+            st.warning(f"⚠️ **{title}**\n" + "\n".join([f"- {w}" for w in warnings]))
+        elif len(warnings) == 1:
+            st.warning(f"⚠️ {warnings[0]}")
+        else:
+            st.warning("⚠️ **表現・内容チェック：**\n" + "\n".join([f"- {w}" for w in warnings]))
+
+def _collect_peer_reports(b: int, current_i: int, num_students: int) -> list[dict]:
+    """同コマ内の別生徒の入力済みコメント（案B：5枠結合後／体験2枠）を収集する"""
+    peers = []
+    for j in range(num_students):
+        if j == current_i:
+            continue
+        if st.session_state.get(f"saved_flag_{b}_{j}", False):
+            continue
+        peer_att = st.session_state.get(f"att_{b}_{j}", "出席（通常）")
+        if "欠席" in str(peer_att):
+            continue
+
+        sel = st.session_state.get(f"sel_student_{b}_{j}")
+        if not sel:
+            continue
+        if sel in ("🆕 新規登録（通常）", "🔰 新規登録（体験）"):
+            peer_name = str(st.session_state.get(f"new_name_{b}_{j}", "")).strip()
+            peer_is_trial = (sel == "🔰 新規登録（体験）")
+        else:
+            parts = str(sel).split(" - ")
+            peer_name = parts[1].strip() if len(parts) > 1 else str(sel)
+            peer_is_trial = False
+
+        if not peer_name:
+            continue
+
+        if peer_is_trial:
+            clean_adv = str(st.session_state.get(f"advc_{b}_{j}", "")).strip()
+            clean_msg = str(st.session_state.get(f"p_msg_{b}_{j}", "")).strip()
+        else:
+            clean_adv = combine_split_sections([
+                st.session_state.get(f"adv_topic_{b}_{j}", ""),
+                st.session_state.get(f"adv_tip_{b}_{j}", ""),
+                st.session_state.get(f"adv_hw_{b}_{j}", ""),
+            ])
+            clean_msg = combine_split_sections([
+                st.session_state.get(f"p_done_{b}_{j}", ""),
+                st.session_state.get(f"p_plan_{b}_{j}", ""),
+            ])
+
+        if clean_adv or clean_msg:
+            peers.append({
+                "name": peer_name,
+                "advice": clean_adv,
+                "parent_msg": clean_msg,
+            })
+    return peers
 
 REACTION_HINTS = {
     "原因を分析した": "💡 【ヒント】「なぜ間違えたか」を自分で気づけた姿勢を具体的に褒めると効果的です。",
@@ -335,6 +406,9 @@ def render_multi_input_page():
                                     if advices:
                                         st.info("💡 **指導アドバイス（生徒タイプ別）**\n" + "\n".join(advices))
 
+                                # 🌟 生徒マスタの「保護者配慮メモ」を安全取得（列未追加でもエラーにならない）
+                                care_note = get_parent_care_note(student_df, student_id=student_id or "", student_name=name)
+
                                 attendance = st.selectbox("📅 出欠状況", ["出席（通常）", "出席（振替授業を消化）", "欠席（後日振替あり）", "欠席（振替なし）"], key=f"att_{b}_{i}")
                                 late_time = st.number_input("⏰ 遅刻時間 (分)", min_value=0, value=0, step=5, key=f"late_{b}_{i}")
 
@@ -350,10 +424,12 @@ def render_multi_input_page():
                                         "next_hw_text": "-", "next_hw_pages": "-", "is_trial": is_trial,
                                         "is_next_continuous": False,
                                         "hw_reason": "", "hw_fix": "", "next_bring": "",
-                                        "sw_records": []
+                                        "sw_records": [],
+                                        "val_warnings": [],
+                                        "warn_ack": True,
                                     })
                                 else:
-                                    # 🌟 NEW: 2コマ連続受講チェック（1つの報告書で2コマ分の給与を自動計上）
+                                    # 🌟 2コマ連続受講チェック（1つの報告書で2コマ分の給与を自動計上）
                                     is_next_continuous = False
                                     if next_class_slot:
                                         is_next_continuous = st.checkbox(
@@ -371,6 +447,12 @@ def render_multi_input_page():
                                         assigned_p = 0
                                         completed_p = 0
                                         last_page_num = 0
+                                        is_continuous = False
+                                        is_hw_forgotten = False
+                                        last_advice = ""
+                                        last_parent_msg = ""
+                                        last_hw_text = ""
+                                        last_hw_pages = ""
 
                                         filtered_text_options = []
                                         for t in text_options:
@@ -414,6 +496,12 @@ def render_multi_input_page():
                                                         
                                                         last_page = str(last_row.get('終了ページ', ''))
                                                         if last_page in ["nan", "", "-"]: last_page = "なし"
+
+                                                        raw_last_adv = str(last_row.get('授業アドバイス', last_row.get('アドバイス', '')))
+                                                        last_advice = "" if raw_last_adv.strip() in ["nan", "", "-"] else raw_last_adv.strip()
+
+                                                        raw_last_pmsg = str(last_row.get('保護者への連絡', ''))
+                                                        last_parent_msg = "" if raw_last_pmsg.strip() in ["nan", "", "-"] else raw_last_pmsg.strip()
                                                 
                                                 last_page_num = int(last_page) if str(last_page).isdigit() else 0
                                                 
@@ -616,7 +704,10 @@ def render_multi_input_page():
                                                         w_nums = st.text_input(f"ミス問題番号 (任意)", key=f"w_{b}_{i}_{q_idx}")
                                                         
                                                         quiz_records.append({
-                                                            "quiz_name": q_name or "不明", "unit": target_chap, "score": score
+                                                            "quiz_name": q_name or "不明",
+                                                            "unit": target_chap,
+                                                            "score": score,
+                                                            "full_marks": current_max,
                                                         })
                                                         if w_nums:
                                                             w_nums_for_sheet_list.append(w_nums)
@@ -695,22 +786,211 @@ def render_multi_input_page():
                                             )
 
                                             st.divider()
+
+                                            # 🌟 保護者配慮メモ（生徒マスタに記入がある場合のみ、コメント欄の真上に常時ピン留め）
+                                            if care_note:
+                                                st.error(f"🚨 **【保護者配慮メモ（必読・非公開）】**\n\n{care_note}")
+
+                                            # 🔎 誤記防止用：当日選んだテキスト名・小テスト名をすぐ上に表示
+                                            ref_parts = []
+                                            if text_name_str and text_name_str != "-":
+                                                ref_parts.append(f"📚 {text_name_str}")
+                                            if quiz_records:
+                                                q_ref = " / ".join([f"{q['quiz_name']}({q['score']}/{q['full_marks']}点)" for q in quiz_records])
+                                                ref_parts.append(f"💯 {q_ref}")
+                                            if ref_parts:
+                                                st.caption("🔎 名称ミス防止（本日データ）：" + " ｜ ".join(ref_parts))
+
+                                            # 📖 NG表現 → 言い換え辞典（常設アコーディオン）
+                                            with st.expander("📖 NG表現 → 言い換え辞典（迷ったら確認）", expanded=False):
+                                                st.markdown(REPHRASE_GUIDE_MARKDOWN)
+
+                                            if reaction in REACTION_HINTS:
+                                                st.markdown(
+                                                    f"<div style='font-size: 0.9em; color: #555; background-color: #F0F8FF; padding: 8px; border-radius: 5px; margin-bottom: 5px;'>{REACTION_HINTS[reaction]}</div>",
+                                                    unsafe_allow_html=True
+                                                )
+
+                                            has_next_hw = False if is_trial else ((selected_hw_text_str not in ["", "-"]) or is_continuous)
+                                            has_low_quiz = any(
+                                                (q.get("full_marks", 100) > 0 and (q.get("score", 0) / q.get("full_marks", 100)) < 0.8)
+                                                for q in quiz_records
+                                            )
+                                            has_hw_unmet = False if is_trial else ((assigned_p > 0 and completed_p < assigned_p) or is_hw_forgotten)
+
+                                            handover_key = f"next_h_{b}_{i}"
+                                            adv_topic = ""
+                                            adv_tip = ""
+                                            adv_hw = ""
+                                            p_done = ""
+                                            p_plan = ""
+                                            trial_advice = ""
+                                            trial_parent = ""
+
+                                            # 各入力欄・各セクションの「すぐ上」に警告を差し込むためのコンテナ枠
+                                            adv_group_warn_slot = None
+                                            adv_topic_warn_slot = None
+                                            adv_tip_warn_slot = None
+                                            adv_hw_warn_slot = None
+                                            par_group_warn_slot = None
+                                            p_done_warn_slot = None
+                                            p_plan_warn_slot = None
+                                            trial_adv_warn_slot = None
+                                            trial_par_warn_slot = None
+
                                             if is_trial:
-                                                st.write("💬 **体験授業コメント**")
-                                                if reaction in REACTION_HINTS:
-                                                    st.markdown(f"<div style='font-size: 0.9em; color: #555; background-color: #F0F8FF; padding: 8px; border-radius: 5px; margin-bottom: 5px;'>{REACTION_HINTS[reaction]}</div>", unsafe_allow_html=True)
-                                                
-                                                advice = st.text_area("🌟 生徒の長所・褒めた点", height=80, key=f"advc_{b}_{i}")
-                                                parent_msg = st.text_area("👪 保護者へお伝えしたいこと", height=80, key=f"p_msg_{b}_{i}")
-                                                next_handover = st.text_area("🔄 入塾に向けた課題・特記事項", height=80, key=f"next_h_{b}_{i}")
+                                                st.write("💬 **体験授業コメント（保護者へ送信・です/ます調）**")
+
+                                                adv_group_warn_slot = st.container()
+                                                trial_adv_warn_slot = st.container()
+                                                trial_advice = st.text_area("🌟 生徒の長所・褒めた点", height=95, key=f"advc_{b}_{i}")
+
+                                                par_group_warn_slot = st.container()
+                                                trial_par_warn_slot = st.container()
+                                                trial_parent = st.text_area("👪 保護者へお伝えしたいこと", height=95, key=f"p_msg_{b}_{i}")
+
+                                                next_handover = st.text_area(
+                                                    "🔒 入塾に向けた課題・特記事項（保護者には送信されません）",
+                                                    height=85,
+                                                    key=handover_key,
+                                                    placeholder="例：計算は丁寧だが文章題に苦手意識あり。次回は図を描く指導から（保護者非公開）"
+                                                )
                                             else:
-                                                st.write("💬 **コメント事項**")
-                                                if reaction in REACTION_HINTS:
-                                                    st.markdown(f"<div style='font-size: 0.9em; color: #555; background-color: #F0F8FF; padding: 8px; border-radius: 5px; margin-bottom: 5px;'>{REACTION_HINTS[reaction]}</div>", unsafe_allow_html=True)
-                                                
-                                                advice = st.text_area("🗣️ 授業でのアドバイス（褒めた点など）", height=80, key=f"advc_{b}_{i}")
-                                                parent_msg = st.text_area("👪 保護者への連絡事項", height=80, key=f"p_msg_{b}_{i}")
-                                                next_handover = st.text_area("🔄 次回への引継ぎ事項", height=80, key=f"next_h_{b}_{i}")
+                                                # ==========================================
+                                                # 🧩 案B確定：5枠分割UI（各枠のすぐ上に警告表示）
+                                                # ==========================================
+                                                st.write("🗣️ **学習アドバイス（保護者へ送信・です/ます調）**")
+                                                st.caption("📝 各枠に入力すると、保存時に自然な段落へ自動結合されます（全枠空欄のままでも保存可）。")
+
+                                                adv_group_warn_slot = st.container()
+
+                                                adv_topic_warn_slot = st.container()
+                                                adv_topic = st.text_area(
+                                                    "① 本日扱った内容と課題",
+                                                    height=72,
+                                                    key=f"adv_topic_{b}_{i}",
+                                                    placeholder="例：進行形の作り方を扱いました。ingをつけるルールにまだ迷う場面がありました。"
+                                                )
+
+                                                adv_tip_warn_slot = st.container()
+                                                adv_tip = st.text_area(
+                                                    "② 具体的な解き方・覚え方のコツ（★重要）",
+                                                    height=72,
+                                                    key=f"adv_tip_{b}_{i}",
+                                                    placeholder="例：単語の最後がeで終わるときはeを消してingをつける手順を順番に確認しましょう。"
+                                                )
+
+                                                hw_box_label = (
+                                                    "③ 宿題・今後の演習で意識すること"
+                                                    if has_next_hw
+                                                    else "③ 今後の演習で意識すること（宿題なしのため任意）"
+                                                )
+                                                adv_hw_warn_slot = st.container()
+                                                adv_hw = st.text_area(
+                                                    hw_box_label,
+                                                    height=72,
+                                                    key=f"adv_hw_{b}_{i}",
+                                                    placeholder="例：宿題でも元の動詞の形を隣にメモしてからingを付けることを意識してみてください。"
+                                                )
+
+                                                st.write("📢 **本日の様子・ご連絡事項（保護者へ送信・です/ます調）**")
+
+                                                par_group_warn_slot = st.container()
+
+                                                p_done_warn_slot = st.container()
+                                                p_done = st.text_area(
+                                                    "① 本日の内容とできたこと・様子",
+                                                    height=72,
+                                                    key=f"p_done_{b}_{i}",
+                                                    placeholder="例：本日は進行形の文法を行いました。解説後は自分でミスに気づいて書き直せていました。"
+                                                )
+
+                                                plan_box_label = (
+                                                    "② 課題と今後の進め方・塾でのフォロー（⚠️小テスト/宿題フォロー推奨）"
+                                                    if (has_low_quiz or has_hw_unmet)
+                                                    else "② 課題と今後の進め方（塾での方針）"
+                                                )
+                                                p_plan_warn_slot = st.container()
+                                                p_plan = st.text_area(
+                                                    plan_box_label,
+                                                    height=72,
+                                                    key=f"p_plan_{b}_{i}",
+                                                    placeholder="例：基本単語の定着が課題のため、次回からキクタンを1から実施して基礎を固めていきます。"
+                                                )
+
+                                                next_handover = st.text_area(
+                                                    "🔒 次回への引継ぎ事項・校舎内メモ（保護者には送信されません）",
+                                                    height=95,
+                                                    key=handover_key,
+                                                    placeholder="例：次回小テスト〇章→テキストP.〇〇から。点数が低く落ち込み気味なので最初に褒めてほしい（保護者非公開）"
+                                                )
+
+                                            # 🛡️ リアルタイム品質チェック（5枠それぞれに警告を分離・必須ブロックなし）
+                                            peer_reports = _collect_peer_reports(b, i, num_students)
+
+                                            guard_res = evaluate_split_report_quality(
+                                                adv_topic=adv_topic,
+                                                adv_tip=adv_tip,
+                                                adv_hw=adv_hw,
+                                                p_done=p_done,
+                                                p_plan=p_plan,
+                                                subject=subject,
+                                                is_trial=is_trial,
+                                                trial_advice=trial_advice,
+                                                trial_parent=trial_parent,
+                                                has_next_hw=has_next_hw,
+                                                has_low_quiz=has_low_quiz,
+                                                has_hw_unmet=has_hw_unmet,
+                                                last_advice=last_advice,
+                                                last_parent_msg=last_parent_msg,
+                                                peer_reports=peer_reports,
+                                                is_group_class=False,
+                                            )
+
+                                            advice = guard_res["advice"]
+                                            parent_msg = guard_res["parent_msg"]
+                                            field_warnings = guard_res["field_warnings"]
+                                            adv_group_warnings = guard_res["advice_group_warnings"]
+                                            par_group_warnings = guard_res["parent_group_warnings"]
+                                            common_warnings = guard_res["common_warnings"]
+                                            val_warnings = guard_res["all_warnings"]
+
+                                            # 👆 各入力欄・セクションの「すぐ上」に該当警告を差し込み表示
+                                            _render_slot_warnings(adv_group_warn_slot, adv_group_warnings)
+                                            _render_slot_warnings(par_group_warn_slot, par_group_warnings)
+
+                                            if is_trial:
+                                                _render_slot_warnings(trial_adv_warn_slot, field_warnings["trial_advice"])
+                                                _render_slot_warnings(trial_par_warn_slot, field_warnings["trial_parent"])
+                                            else:
+                                                _render_slot_warnings(adv_topic_warn_slot, field_warnings["adv_topic"])
+                                                _render_slot_warnings(adv_tip_warn_slot, field_warnings["adv_tip"])
+                                                _render_slot_warnings(adv_hw_warn_slot, field_warnings["adv_hw"])
+                                                _render_slot_warnings(p_done_warn_slot, field_warnings["p_done"])
+                                                _render_slot_warnings(p_plan_warn_slot, field_warnings["p_plan"])
+
+                                            if common_warnings:
+                                                st.warning(
+                                                    "⚠️ **両欄の共通チェック：**\n"
+                                                    + "\n".join([f"- {w}" for w in common_warnings])
+                                                )
+
+                                            warn_ack = True
+                                            if val_warnings:
+                                                warn_ack = st.checkbox(
+                                                    f"上記の警告（計{len(val_warnings)}件）を確認しました（このまま保存する）",
+                                                    key=f"warn_ack_{b}_{i}"
+                                                )
+
+                                            # 📱 結合後の見え方をその場で確認できる送信プレビュー
+                                            if advice or parent_msg:
+                                                with st.expander("📱 保護者への送信プレビュー（結合後）", expanded=False):
+                                                    h_adv = REPORT_HEADING_TRIAL_ADVICE if is_trial else REPORT_HEADING_ADVICE
+                                                    h_par = REPORT_HEADING_TRIAL_PARENT if is_trial else REPORT_HEADING_PARENT
+                                                    if advice:
+                                                        st.markdown(f"**{h_adv}**\n\n" + advice.replace("\n", "  \n"))
+                                                    if parent_msg:
+                                                        st.markdown(f"**{h_par}**\n\n" + parent_msg.replace("\n", "  \n"))
 
 
                                         input_data_list.append({
@@ -729,7 +1009,9 @@ def render_multi_input_page():
                                             "hw_reason": hw_reason_val,
                                             "hw_fix": hw_fix_val,
                                             "next_bring": next_bring_val,
-                                            "sw_records": sw_records 
+                                            "sw_records": sw_records,
+                                            "val_warnings": val_warnings,
+                                            "warn_ack": warn_ack,
                                         })
 
                                         st.write("")
@@ -739,77 +1021,80 @@ def render_multi_input_page():
                                         # ==========================================
                                         single_btn_label = f"👤 {name} の記録を保存（連続2コマ分）" if (is_next_continuous and next_class_slot) else f"👤 {name} の記録だけを個別に保存"
                                         if st.button(single_btn_label, key=f"save_single_{b}_{i}", use_container_width=True):
-                                            with st.status(f"{name} のデータを保存中...", expanded=True) as status:
-                                                date_str_s = date.strftime("%Y/%m/%d") if hasattr(date, 'strftime') else str(date)
+                                            if val_warnings and not warn_ack:
+                                                st.warning("⚠️ 各入力欄のすぐ上に出ている黄色枠の警告を修正するか、「上記の警告を確認しました」にチェックを入れてから保存してください。")
+                                            else:
+                                                with st.status(f"{name} のデータを保存中...", expanded=True) as status:
+                                                    date_str_s = date.strftime("%Y/%m/%d") if hasattr(date, 'strftime') else str(date)
 
-                                                if is_next_continuous and next_class_slot:
-                                                    main_row = _build_main_log_row(
-                                                        date_str_s, student_id, name, subject, text_name_str, advanced_p_str,
-                                                        teacher_name, actual_class_type, attendance, class_slot, advice,
-                                                        parent_msg, next_handover, assigned_p, completed_p, motivation_rank,
-                                                        hw_reason_val, hw_fix_val, selected_hw_text_str, next_hw_pages_str,
-                                                        late_time, concentration or "-", reaction or "-", next_bring_val
-                                                    )
-                                                    cont_row = _build_continuous_next_row(
-                                                        date_str_s, student_id, name, teacher_name,
-                                                        next_actual_class_type, next_class_slot, class_slot
-                                                    )
-                                                    success = robust_api_call(
-                                                        save_logs_to_spreadsheet, [main_row, cont_row], fallback_value=False
-                                                    )
-                                                else:
-                                                    success = robust_api_call(
-                                                        save_to_spreadsheet,
-                                                        student_id=student_id, name=name, subject=subject, text_name=text_name_str,
-                                                        advanced_p=advanced_p_str, quiz_records=[], date=date, 
-                                                        teacher_name=teacher_name, class_type=actual_class_type,
-                                                        attendance=attendance, class_slot=class_slot, advice=advice, parent_msg=parent_msg,
-                                                        next_handover=next_handover, assigned_p=assigned_p, completed_p=completed_p, 
-                                                        motivation_rank=motivation_rank, next_hw_text=selected_hw_text_str,
-                                                        next_hw_pages=next_hw_pages_str, late_time=late_time,        
-                                                        concentration=concentration or "-", reaction=reaction or "-",
-                                                        hw_reason=hw_reason_val, hw_fix=hw_fix_val, next_bring=next_bring_val,
-                                                        fallback_value=False 
-                                                    )
-
-                                                if success: 
-                                                    if sw_records:
-                                                        sw_single_rows = []
-                                                        for sw_rec in sw_records:
-                                                            sw_single_rows.append([
-                                                                date_str_s, student_id, name, subject, sw_rec["text"], sw_rec["start"], sw_rec["end"], teacher_name
-                                                            ])
-                                                        robust_api_call(save_school_work_progress_logs, sw_single_rows)
-
-                                                    if quiz_records and len(quiz_records) > 0:
-                                                        single_quiz_rows = []
-                                                        slot_short = class_slot.split(" ")[0] if class_slot else "授業内"
-                                                        for q in quiz_records:
-                                                            single_quiz_rows.append([
-                                                                date_str_s, name, q["quiz_name"], q["unit"], q["score"], "", slot_short
-                                                            ])
-                                                        robust_api_call(save_quizzes_to_dedicated_sheet, single_quiz_rows)
-                                                    
-                                                    if attendance != "欠席（振替なし）" and "欠席" not in attendance and not is_trial:
-                                                        try:
-                                                            robust_api_call(update_student_homework_rate, name, subject, assigned_p, completed_p)
-                                                        except Exception:
-                                                            pass 
-                                                    
-                                                    status.update(label="保存完了！", state="complete", expanded=False)
                                                     if is_next_continuous and next_class_slot:
-                                                        st.success(f"✅ {name} の記録（{class_slot.split(' ')[0]} ＋ 連続 {next_slot_short}）を保存しました！")
+                                                        main_row = _build_main_log_row(
+                                                            date_str_s, student_id, name, subject, text_name_str, advanced_p_str,
+                                                            teacher_name, actual_class_type, attendance, class_slot, advice,
+                                                            parent_msg, next_handover, assigned_p, completed_p, motivation_rank,
+                                                            hw_reason_val, hw_fix_val, selected_hw_text_str, next_hw_pages_str,
+                                                            late_time, concentration or "-", reaction or "-", next_bring_val
+                                                        )
+                                                        cont_row = _build_continuous_next_row(
+                                                            date_str_s, student_id, name, teacher_name,
+                                                            next_actual_class_type, next_class_slot, class_slot
+                                                        )
+                                                        success = robust_api_call(
+                                                            save_logs_to_spreadsheet, [main_row, cont_row], fallback_value=False
+                                                        )
                                                     else:
-                                                        st.success(f"✅ {name} の記録を保存しました！")
-                                                    
-                                                    st.session_state[f"saved_flag_{b}_{i}"] = True
-                                                    st.session_state[f"saved_name_{b}_{i}"] = name
-                                                    st.session_state[f"saved_att_{b}_{i}"] = attendance
-                                                    st.session_state[f"saved_next_cont_{b}_{i}"] = is_next_continuous
-                                                    single_save_triggered = True
-                                                else:
-                                                    status.update(label="保存失敗", state="error", expanded=True)
-                                                    st.error(f"❌ {name} の保存に失敗しました。通信状況を確認して再度お試しください。")
+                                                        success = robust_api_call(
+                                                            save_to_spreadsheet,
+                                                            student_id=student_id, name=name, subject=subject, text_name=text_name_str,
+                                                            advanced_p=advanced_p_str, quiz_records=[], date=date, 
+                                                            teacher_name=teacher_name, class_type=actual_class_type,
+                                                            attendance=attendance, class_slot=class_slot, advice=advice, parent_msg=parent_msg,
+                                                            next_handover=next_handover, assigned_p=assigned_p, completed_p=completed_p, 
+                                                            motivation_rank=motivation_rank, next_hw_text=selected_hw_text_str,
+                                                            next_hw_pages=next_hw_pages_str, late_time=late_time,        
+                                                            concentration=concentration or "-", reaction=reaction or "-",
+                                                            hw_reason=hw_reason_val, hw_fix=hw_fix_val, next_bring=next_bring_val,
+                                                            fallback_value=False 
+                                                        )
+
+                                                    if success: 
+                                                        if sw_records:
+                                                            sw_single_rows = []
+                                                            for sw_rec in sw_records:
+                                                                sw_single_rows.append([
+                                                                    date_str_s, student_id, name, subject, sw_rec["text"], sw_rec["start"], sw_rec["end"], teacher_name
+                                                                ])
+                                                            robust_api_call(save_school_work_progress_logs, sw_single_rows)
+
+                                                        if quiz_records and len(quiz_records) > 0:
+                                                            single_quiz_rows = []
+                                                            slot_short = class_slot.split(" ")[0] if class_slot else "授業内"
+                                                            for q in quiz_records:
+                                                                single_quiz_rows.append([
+                                                                    date_str_s, name, q["quiz_name"], q["unit"], q["score"], "", slot_short
+                                                                ])
+                                                            robust_api_call(save_quizzes_to_dedicated_sheet, single_quiz_rows)
+                                                        
+                                                        if attendance != "欠席（振替なし）" and "欠席" not in attendance and not is_trial:
+                                                            try:
+                                                                robust_api_call(update_student_homework_rate, name, subject, assigned_p, completed_p)
+                                                            except Exception:
+                                                                pass 
+                                                        
+                                                        status.update(label="保存完了！", state="complete", expanded=False)
+                                                        if is_next_continuous and next_class_slot:
+                                                            st.success(f"✅ {name} の記録（{class_slot.split(' ')[0]} ＋ 連続 {next_slot_short}）を保存しました！")
+                                                        else:
+                                                            st.success(f"✅ {name} の記録を保存しました！")
+                                                        
+                                                        st.session_state[f"saved_flag_{b}_{i}"] = True
+                                                        st.session_state[f"saved_name_{b}_{i}"] = name
+                                                        st.session_state[f"saved_att_{b}_{i}"] = attendance
+                                                        st.session_state[f"saved_next_cont_{b}_{i}"] = is_next_continuous
+                                                        single_save_triggered = True
+                                                    else:
+                                                        status.update(label="保存失敗", state="error", expanded=True)
+                                                        st.error(f"❌ {name} の保存に失敗しました。通信状況を確認して再度お試しください。")
 
             st.divider()
             
@@ -826,133 +1111,147 @@ def render_multi_input_page():
                 # 🚀 【全員まとめて保存】完全バルク対応版（連続コマ自動生成含む）
                 # ==========================================
                 if st.button(btn_label, type="primary", key=f"save_all_{b}", use_container_width=True):
-                    with st.status("データを保存中...", expanded=True) as status:
-                        
-                        all_main_log_rows = []
-                        all_continuous_next_rows = []
-                        all_class_quiz_rows = []
-                        all_school_work_rows = []
-                        pending_updates = []
-                        absent_indices = []
-                        
-                        date_str = date.strftime("%Y/%m/%d") if hasattr(date, 'strftime') else str(date)
-                        
-                        for data in input_data_list:
-                            options_idx = data["original_idx"]
+                    unacked_students = []
+                    for data in input_data_list:
+                        idx_chk = data["original_idx"]
+                        if st.session_state.get(f"saved_flag_{b}_{idx_chk}", False) or "欠席" in data.get("attendance", ""):
+                            continue
+                        if data.get("val_warnings") and not data.get("warn_ack", True):
+                            unacked_students.append(f"{data['name']}（警告{len(data['val_warnings'])}件が未確認）")
+
+                    if unacked_students:
+                        st.warning(
+                            "⚠️ 表現チェックが未確認の生徒がいるため一括保存を待機しました。各入力欄のすぐ上に出ている警告を修正するか、確認チェックを入れてから再度押してください：\n- "
+                            + "\n- ".join(unacked_students)
+                        )
+                    else:
+                        with st.status("データを保存中...", expanded=True) as status:
                             
-                            if st.session_state.get(f"saved_flag_{b}_{options_idx}", False):
-                                continue
+                            all_main_log_rows = []
+                            all_continuous_next_rows = []
+                            all_class_quiz_rows = []
+                            all_school_work_rows = []
+                            pending_updates = []
+                            absent_indices = []
+                            
+                            date_str = date.strftime("%Y/%m/%d") if hasattr(date, 'strftime') else str(date)
+                            
+                            for data in input_data_list:
+                                options_idx = data["original_idx"]
+                                
+                                if st.session_state.get(f"saved_flag_{b}_{options_idx}", False):
+                                    continue
 
-                            if "欠席" in data.get("attendance", ""):
-                                absent_indices.append((options_idx, data.get("name", "生徒"), data.get("attendance", "")))
-                                continue
+                                if "欠席" in data.get("attendance", ""):
+                                    absent_indices.append((options_idx, data.get("name", "生徒"), data.get("attendance", "")))
+                                    continue
 
-                            all_main_log_rows.append(_build_main_log_row(
-                                date_str,
-                                data.get("student_id", ""),
-                                data.get("name", ""),
-                                data.get("subject", ""),
-                                data.get("text_name_str", data.get("text_name", "")),
-                                data.get("advanced_p_str", ""),
-                                teacher_name,
-                                actual_class_type,
-                                data.get("attendance", ""),
-                                class_slot,
-                                data.get("advice", ""),
-                                data.get("parent_msg", ""),
-                                data.get("next_handover", ""),
-                                data.get("assigned_p", 0),
-                                data.get("completed_p", 0),
-                                data.get("motivation_rank", ""),
-                                data.get("hw_reason", ""),
-                                data.get("hw_fix", ""),
-                                data.get("next_hw_text", ""),
-                                data.get("next_hw_pages", ""),
-                                data.get("late_time", ""),
-                                data.get("concentration", ""),
-                                data.get("reaction", ""),
-                                data.get("next_bring", "")
-                            ))
-
-                            # 🌟 連続コマチェックONの生徒は、次のコマ用レコードを自動生成
-                            if next_class_slot and data.get("is_next_continuous"):
-                                all_continuous_next_rows.append(_build_continuous_next_row(
-                                    date_str=date_str,
-                                    student_id=data.get("student_id", ""),
-                                    name=data.get("name", ""),
-                                    teacher_name=teacher_name,
-                                    next_class_type=next_actual_class_type,
-                                    next_class_slot=next_class_slot,
-                                    origin_slot=class_slot
+                                all_main_log_rows.append(_build_main_log_row(
+                                    date_str,
+                                    data.get("student_id", ""),
+                                    data.get("name", ""),
+                                    data.get("subject", ""),
+                                    data.get("text_name_str", data.get("text_name", "")),
+                                    data.get("advanced_p_str", ""),
+                                    teacher_name,
+                                    actual_class_type,
+                                    data.get("attendance", ""),
+                                    class_slot,
+                                    data.get("advice", ""),
+                                    data.get("parent_msg", ""),
+                                    data.get("next_handover", ""),
+                                    data.get("assigned_p", 0),
+                                    data.get("completed_p", 0),
+                                    data.get("motivation_rank", ""),
+                                    data.get("hw_reason", ""),
+                                    data.get("hw_fix", ""),
+                                    data.get("next_hw_text", ""),
+                                    data.get("next_hw_pages", ""),
+                                    data.get("late_time", ""),
+                                    data.get("concentration", ""),
+                                    data.get("reaction", ""),
+                                    data.get("next_bring", "")
                                 ))
 
-                            if data.get("quiz_records") and len(data["quiz_records"]) > 0:
-                                slot_short = class_slot.split(" ")[0] if class_slot else "授業内"
-                                for q in data["quiz_records"]:
-                                    all_class_quiz_rows.append([
-                                        date_str, data["name"], q["quiz_name"], q["unit"], q["score"], "", slot_short
-                                    ])
+                                # 🌟 連続コマチェックONの生徒は、次のコマ用レコードを自動生成
+                                if next_class_slot and data.get("is_next_continuous"):
+                                    all_continuous_next_rows.append(_build_continuous_next_row(
+                                        date_str=date_str,
+                                        student_id=data.get("student_id", ""),
+                                        name=data.get("name", ""),
+                                        teacher_name=teacher_name,
+                                        next_class_type=next_actual_class_type,
+                                        next_class_slot=next_class_slot,
+                                        origin_slot=class_slot
+                                    ))
+
+                                if data.get("quiz_records") and len(data["quiz_records"]) > 0:
+                                    slot_short = class_slot.split(" ")[0] if class_slot else "授業内"
+                                    for q in data["quiz_records"]:
+                                        all_class_quiz_rows.append([
+                                            date_str, data["name"], q["quiz_name"], q["unit"], q["score"], "", slot_short
+                                        ])
+                                        
+                                if data.get("sw_records"):
+                                    for sw_rec in data["sw_records"]:
+                                        all_school_work_rows.append([
+                                            date_str, data["student_id"], data["name"], data["subject"], 
+                                            sw_rec["text"], sw_rec["start"], sw_rec["end"], teacher_name
+                                        ])
+
+                                pending_updates.append(data)
+
+                            rows_to_send = all_main_log_rows + all_continuous_next_rows
+                            all_success = True
+                            
+                            if rows_to_send:
+                                status.write("📝 全員のメイン記録（連続コマ分含む）を一括送信中...")
+                                success = robust_api_call(save_logs_to_spreadsheet, rows_to_send, fallback_value=False)
+                                if not success:
+                                    all_success = False
                                     
-                            if data.get("sw_records"):
-                                for sw_rec in data["sw_records"]:
-                                    all_school_work_rows.append([
-                                        date_str, data["student_id"], data["name"], data["subject"], 
-                                        sw_rec["text"], sw_rec["start"], sw_rec["end"], teacher_name
-                                    ])
+                            if all_success and all_class_quiz_rows:
+                                status.write("💯 全員の小テスト記録を一括送信中...")
+                                success_q = robust_api_call(save_quizzes_to_dedicated_sheet, all_class_quiz_rows, fallback_value=False)
+                                if not success_q:
+                                    all_success = False
+                                    
+                            if all_success and all_school_work_rows:
+                                status.write("🎒 学校ワークの進捗を送信中...")
+                                success_sw = robust_api_call(save_school_work_progress_logs, all_school_work_rows, fallback_value=False)
+                                if not success_sw:
+                                    all_success = False
 
-                            pending_updates.append(data)
+                            if all_success:
+                                # 🌟 保存成功後にはじめてフラグ確定＆履行率更新を実行
+                                for options_idx, abs_name, abs_att in absent_indices:
+                                    st.session_state[f"saved_flag_{b}_{options_idx}"] = True
+                                    st.session_state[f"saved_name_{b}_{options_idx}"] = abs_name
+                                    st.session_state[f"saved_att_{b}_{options_idx}"] = abs_att
+                                    st.session_state[f"saved_next_cont_{b}_{options_idx}"] = False
 
-                        rows_to_send = all_main_log_rows + all_continuous_next_rows
-                        all_success = True
-                        
-                        if rows_to_send:
-                            status.write("📝 全員のメイン記録（連続コマ分含む）を一括送信中...")
-                            success = robust_api_call(save_logs_to_spreadsheet, rows_to_send, fallback_value=False)
-                            if not success:
-                                all_success = False
-                                
-                        if all_success and all_class_quiz_rows:
-                            status.write("💯 全員の小テスト記録を一括送信中...")
-                            success_q = robust_api_call(save_quizzes_to_dedicated_sheet, all_class_quiz_rows, fallback_value=False)
-                            if not success_q:
-                                all_success = False
-                                
-                        if all_success and all_school_work_rows:
-                            status.write("🎒 学校ワークの進捗を送信中...")
-                            success_sw = robust_api_call(save_school_work_progress_logs, all_school_work_rows, fallback_value=False)
-                            if not success_sw:
-                                all_success = False
+                                for data in pending_updates:
+                                    options_idx = data["original_idx"]
+                                    if "欠席" not in data["attendance"] and not data.get("is_trial"):
+                                        try:
+                                            robust_api_call(update_student_homework_rate, data["name"], data["subject"], data["assigned_p"], data["completed_p"])
+                                        except Exception:
+                                            pass
+                                    st.session_state[f"saved_flag_{b}_{options_idx}"] = True
+                                    st.session_state[f"saved_name_{b}_{options_idx}"] = data["name"]
+                                    st.session_state[f"saved_att_{b}_{options_idx}"] = data.get("attendance", "")
+                                    st.session_state[f"saved_next_cont_{b}_{options_idx}"] = data.get("is_next_continuous", False)
 
-                        if all_success:
-                            # 🌟 保存成功後にはじめてフラグ確定＆履行率更新を実行
-                            for options_idx, abs_name, abs_att in absent_indices:
-                                st.session_state[f"saved_flag_{b}_{options_idx}"] = True
-                                st.session_state[f"saved_name_{b}_{options_idx}"] = abs_name
-                                st.session_state[f"saved_att_{b}_{options_idx}"] = abs_att
-                                st.session_state[f"saved_next_cont_{b}_{options_idx}"] = False
-
-                            for data in pending_updates:
-                                options_idx = data["original_idx"]
-                                if "欠席" not in data["attendance"] and not data.get("is_trial"):
-                                    try:
-                                        robust_api_call(update_student_homework_rate, data["name"], data["subject"], data["assigned_p"], data["completed_p"])
-                                    except Exception:
-                                        pass
-                                st.session_state[f"saved_flag_{b}_{options_idx}"] = True
-                                st.session_state[f"saved_name_{b}_{options_idx}"] = data["name"]
-                                st.session_state[f"saved_att_{b}_{options_idx}"] = data.get("attendance", "")
-                                st.session_state[f"saved_next_cont_{b}_{options_idx}"] = data.get("is_next_continuous", False)
-
-                            status.update(label="保存完了！", state="complete", expanded=False)
-                            if all_continuous_next_rows:
-                                st.success(f"✅ コマ {b+1}（{actual_attendees}名）＋ 連続 {next_slot_short}（{len(all_continuous_next_rows)}名）の記録を保存しました！")
+                                status.update(label="保存完了！", state="complete", expanded=False)
+                                if all_continuous_next_rows:
+                                    st.success(f"✅ コマ {b+1}（{actual_attendees}名）＋ 連続 {next_slot_short}（{len(all_continuous_next_rows)}名）の記録を保存しました！")
+                                else:
+                                    st.success(f"✅ コマ {b+1}（{actual_attendees}名）の記録を保存しました！")
+                                st.session_state['last_saved_time'] = None 
+                                all_save_triggered = (b, num_students)
                             else:
-                                st.success(f"✅ コマ {b+1}（{actual_attendees}名）の記録を保存しました！")
-                            st.session_state['last_saved_time'] = None 
-                            all_save_triggered = (b, num_students)
-                        else:
-                            status.update(label="一部の保存に失敗しました", state="error", expanded=True)
-                            st.error("🚨 通信エラーが発生しました。時間を置いてからやり直してください。")
+                                status.update(label="一部の保存に失敗しました", state="error", expanded=True)
+                                st.error("🚨 通信エラーが発生しました。時間を置いてからやり直してください。")
 
             saved_count = sum(1 for idx in range(num_students) if st.session_state.get(f"saved_flag_{b}_{idx}", False))
             if saved_count == num_students and num_students > 0 and not all_save_triggered:
@@ -974,7 +1273,8 @@ def render_multi_input_page():
             "saved_flag", "saved_name", "saved_att", "saved_next_cont",
             "hw_reason", "hw_fix", "bring", "adv_unit", "hw_unit",
             "adv_ranges_num", "adv_s", "adv_e",
-            "num_sw", "sw_text", "sw_s", "sw_e", "next_cont"
+            "num_sw", "sw_text", "sw_s", "sw_e", "next_cont", "warn_ack",
+            "adv_topic", "adv_tip", "adv_hw", "p_done", "p_plan"
         ]
         for i_idx in range(students_count):
             for key in list(st.session_state.keys()):

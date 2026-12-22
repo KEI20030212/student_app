@@ -26,6 +26,17 @@ from utils.g_drive import (
     clear_daily_drive_cache
 )
 from utils.api_guard import robust_api_call
+from utils.report_guard import (
+    REPORT_HEADING_ADVICE,
+    REPORT_HEADING_PARENT,
+    REPORT_HEADING_TRIAL_ADVICE,
+    REPORT_HEADING_TRIAL_PARENT,
+    format_concentration_for_parent,
+    format_reaction_for_parent,
+    format_hw_reason_for_parent,
+    format_hw_fix_for_parent,
+    get_parent_care_note,
+)
 
 TIME_SLOTS = [
     "Aコマ目 (9:30~11:00)", "Bコマ目 (11:10~12:40)",
@@ -456,7 +467,7 @@ def render_email_report_tab(can_use_report):
             if total_uploaded_photos > 0:
                 with st.expander(
                     f"🖼️ 本日の答案サムネイル一括確認（全{total_uploaded_photos}枚・クリックで開閉）",
-                    expanded=False
+                    expanded=True
                 ):
                     thumb_map = fetch_thumbnails_batch(tuple(all_files_for_thumb), size=500)
 
@@ -552,10 +563,11 @@ def render_email_report_tab(can_use_report):
                 student_id = str(student_info.get(id_col, "未設定")).strip()
                 student_name = str(student_info.get(name_col, "不明")).strip()
                 aud = audit_map.get(student_id, {})
+                care_note = get_parent_care_note(df_students, student_id=student_id, student_name=student_name)
 
                 parent_email = ""
                 if not df_students.empty and '生徒ID' in df_students.columns:
-                    target_row = df_students[df_students['生徒ID'].astype(str) == student_id]
+                    target_row = df_students[df_students['生徒ID'].astype(str).str.strip() == student_id]
                     if not target_row.empty and '保護者メールアドレス' in target_row.columns:
                         email_val = target_row.iloc[0]['保護者メールアドレス']
                         if pd.notna(email_val) and str(email_val).strip() != "":
@@ -563,7 +575,11 @@ def render_email_report_tab(can_use_report):
 
                 student_classes = daily_logs[daily_logs[id_col].astype(str) == student_id]
                 student_cont_logs = cont_logs[cont_logs[id_col].astype(str) == student_id] if not cont_logs.empty else pd.DataFrame()
-                class_sections = []; advice_sections = []; hw_sections = []; parent_msg_sections = []; bring_sections = []
+                class_sections = []
+                advice_sections = []
+                hw_sections = []
+                parent_msg_sections = []
+                bring_sections = []
                 is_myetore_used = False 
 
                 for _, row in student_classes.iterrows():
@@ -572,45 +588,70 @@ def render_email_report_tab(can_use_report):
                     period = _resolve_display_period(row, student_cont_logs)
                     
                     text_name = str(row.get("テキスト", "")).strip()
-                    if text_name == "nan": text_name = ""
+                    if text_name == "nan":
+                        text_name = ""
                     end_page = str(row.get("終了ページ", "")).strip()
-                    if end_page == "nan": end_page = ""
+                    if end_page == "nan":
+                        end_page = ""
                     
-                    if "Myeトレ" in text_name: is_myetore_used = True
+                    if "Myeトレ" in text_name:
+                        is_myetore_used = True
                     
-                    if end_page: progress = "\n " + end_page.replace("\n", "\n ") if "\n" in end_page else end_page
-                    elif text_name: progress = f"{text_name}"
-                    else: progress = "（未入力）"
+                    if end_page:
+                        progress = "\n " + end_page.replace("\n", "\n ") if "\n" in end_page else end_page
+                    elif text_name:
+                        progress = f"{text_name}"
+                    else:
+                        progress = "（未入力）"
                     
-                    concentration = row.get("集中力", "")
-                    reaction = row.get("ミスへの反応", "")
-                    attitude = f"集中力: {concentration} / ミスへの反応: {reaction}" if concentration or reaction else "（未入力）"
+                    # 🛡️ プルダウン4項目を保護者向け表現へ自動変換（シートの集計値はそのまま）
+                    concentration = format_concentration_for_parent(row.get("集中力", ""))
+                    reaction = format_reaction_for_parent(row.get("ミスへの反応", ""))
+                    if concentration or reaction:
+                        conc_disp = concentration if concentration else "（未入力）"
+                        reac_disp = reaction if reaction else "（未入力）"
+                        attitude = f"集中力: {conc_disp} / ミスへの反応: {reac_disp}"
+                    else:
+                        attitude = "（未入力）"
 
-                    hw_reason = str(row.get("未達成の理由", "")).strip()
-                    hw_fix = str(row.get("本日の修正策", "")).strip()
-                    hw_status_line = f"\n・宿題状況：未達成（理由: {hw_reason.replace('その他: ','')} ➡ 対策: {hw_fix.replace('その他: ','')}）" if (hw_reason and hw_reason != "nan") or (hw_fix and hw_fix != "nan") else ""
+                    hw_reason = format_hw_reason_for_parent(row.get("未達成の理由", ""))
+                    hw_fix = format_hw_fix_for_parent(row.get("本日の修正策", ""))
+                    if hw_reason and hw_fix:
+                        hw_status_line = f"\n・宿題状況：未達成（理由: {hw_reason} ➡ 対策: {hw_fix}）"
+                    elif hw_reason:
+                        hw_status_line = f"\n・宿題状況：未達成（理由: {hw_reason}）"
+                    elif hw_fix:
+                        hw_status_line = f"\n・宿題状況：未達成（対策: {hw_fix}）"
+                    else:
+                        hw_status_line = ""
                     
                     advice = str(row.get("授業アドバイス", row.get("アドバイス", ""))).strip()
                     parent_msg = str(row.get("保護者への連絡", "")).strip()
                     
                     bring = str(row.get("次回の持ち物", "")).strip()
-                    if bring and bring != "nan": bring_sections.append(f"・{bring}（{subject}）")
+                    if bring and bring != "nan":
+                        bring_sections.append(f"・{bring}（{subject}）")
                     
                     next_hw_pages = str(row.get("次回の宿題ページ数", "")).strip()
-                    if next_hw_pages == "nan" or next_hw_pages == "-": next_hw_pages = ""
+                    if next_hw_pages in ("nan", "-"):
+                        next_hw_pages = ""
                     hw_content = f"{next_hw_pages}" if next_hw_pages else ""
 
                     prefix = "🎨 【体験内容】" if bucket_name == "体験授業" else "📅 【授業内容】"
                     class_text = f"{prefix}（{period} / {subject} / 担当：{teacher}）\n・進捗：{progress}\n・様子：{attitude}{hw_status_line}"
                     class_sections.append(class_text)
 
-                    if advice and advice not in ["nan", ""]: advice_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{advice}")
-                    if parent_msg and parent_msg not in ["nan", ""]: parent_msg_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{parent_msg}")
-                    if hw_content: hw_sections.append(f"《{subject if bucket_name != '体験授業' else ''} {teacher}先生より》\n{hw_content}")
+                    author_label = f"{teacher}先生より" if bucket_name == "体験授業" else f"{subject} {teacher}先生より"
+                    if advice and advice not in ("nan", "", "-"):
+                        advice_sections.append(f"《{author_label}》\n{advice}")
+                    if parent_msg and parent_msg not in ("nan", "", "-"):
+                        parent_msg_sections.append(f"《{author_label}》\n{parent_msg}")
+                    if hw_content:
+                        hw_sections.append(f"《{author_label}》\n{hw_content}")
 
                 classes_text = "\n\n".join(class_sections)
-                bring_text = f"🎒 【次回の持ち物】\n" + "\n".join(bring_sections) + "\n\n" if bring_sections else ""
-                hw_text = f"📘 【次回の宿題】\n" + "\n\n".join(hw_sections) + "\n\n" if hw_sections else ""
+                bring_text = "🎒 【次回の持ち物】\n" + "\n".join(bring_sections) + "\n\n" if bring_sections else ""
+                hw_text = "📘 【次回の宿題】\n" + "\n\n".join(hw_sections) + "\n\n" if hw_sections else ""
 
                 quiz_text = "小テストは実施していません"
                 drive_url_line = ""
@@ -625,19 +666,29 @@ def render_email_report_tab(can_use_report):
                         if folder_id:
                             drive_url_line = f"📂 【本日の答案確認URL】\nhttps://drive.google.com/drive/folders/{folder_id}\n\n"
 
-                if is_myetore_used: quiz_results_list.append("Myeトレの該当範囲をご確認ください")
-                if quiz_results_list: quiz_text = "\n・".join(quiz_results_list)
+                if is_myetore_used:
+                    quiz_results_list.append("Myeトレの該当範囲をご確認ください")
+                if quiz_results_list:
+                    quiz_text = "\n・".join(quiz_results_list)
 
                 email_subject = f"【授業報告】{date_str} {student_name} 様の学習レポート"
                 
                 if bucket_name == "体験授業":
-                    advices_block = f"🗣️ 【本日の輝いていた点】\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
-                    msgs_block = f"📢 【今後の課題・ご提案】\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
-                    email_message = f"保護者様\n\n本日は {student_name} さんの「体験授業」にお越しいただき、ありがとうございました！\n\n{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n{drive_url_line}{bring_text}{advices_block}{msgs_block}引き続きよろしくお願いいたします。\n（システム自動送信）"
+                    advices_block = f"{REPORT_HEADING_TRIAL_ADVICE}\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
+                    msgs_block = f"{REPORT_HEADING_TRIAL_PARENT}\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
+                    email_message = (
+                        f"保護者様\n\n本日は {student_name} さんの「体験授業」にお越しいただき、ありがとうございました！\n\n"
+                        f"{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n"
+                        f"{drive_url_line}{bring_text}{advices_block}{msgs_block}引き続きよろしくお願いいたします。\n（システム自動送信）"
+                    )
                 else:
-                    advices_block = f"🗣️ 【アドバイス(褒めた点など)】\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
-                    msgs_block = f"📢 【ご連絡事項】\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
-                    email_message = f"保護者様\n\nお世話になっております。本日の {student_name} さんの授業報告です。\n\n{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n{drive_url_line}{bring_text}{hw_text}{advices_block}{msgs_block}よろしくお願いいたします。\n（システム自動送信）"
+                    advices_block = f"{REPORT_HEADING_ADVICE}\n" + "\n\n".join(advice_sections) + "\n\n" if advice_sections else ""
+                    msgs_block = f"{REPORT_HEADING_PARENT}\n" + "\n\n".join(parent_msg_sections) + "\n\n" if parent_msg_sections else ""
+                    email_message = (
+                        f"保護者様\n\nお世話になっております。本日の {student_name} さんの授業報告です。\n\n"
+                        f"{classes_text}\n\n💯 【小テスト結果】\n・{quiz_text}\n\n"
+                        f"{drive_url_line}{bring_text}{hw_text}{advices_block}{msgs_block}よろしくお願いいたします。\n（システム自動送信）"
+                    )
 
                 checkbox_key = f"email_sent_{date_str}_{student_id}"
                 is_already_sent = student_id in sent_id_list
@@ -655,20 +706,31 @@ def render_email_report_tab(can_use_report):
                 else:
                     photo_badge = ""
                 
+                care_badge = " ［🚨 配慮メモ］" if care_note else ""
                 label_suffix = " ［✅ 送信完了］" if check_val else ""
+
                 with c_exp:
-                    with st.expander(f"👤 {student_name}{photo_badge}{label_suffix}", expanded=not check_val):
+                    with st.expander(f"👤 {student_name}{photo_badge}{care_badge}{label_suffix}", expanded=not check_val):
+                        if care_note:
+                            st.error(f"🚨 **【保護者配慮メモ（送信前確認・非公開）】**\n\n{care_note}")
+
+                        if st_status == "missing":
+                            st.warning("⚠️ 小テストの答案写真が不足しています。Driveへ保存してから送信することをおすすめします。")
+
+                        addr_key = f"email_addr_{date_str}_{student_id}"
+                        body_key = f"email_body_{date_str}_{student_id}"
+                        btn_key = f"email_btn_send_{date_str}_{student_id}"
+
                         col_mail, col_btn = st.columns([3, 1])
-                        
                         with col_mail:
-                            target_email = st.text_input("✉️ 送信先メールアドレス", value=parent_email, key=f"addr_{student_id}")
+                            target_email = st.text_input("✉️ 送信先メールアドレス", value=parent_email, key=addr_key)
                             
-                        st.text_area("📝 メールのプレビュー（ここで手直し可能）", value=email_message, height=300, key=f"body_{student_id}")
+                        st.text_area("📝 メールのプレビュー（ここで手直し可能）", value=email_message, height=300, key=body_key)
                         
-                        if st.button("📧 この内容でメールを送信する", key=f"btn_send_{student_id}", type="primary"):
+                        if st.button("📧 この内容でメールを送信する", key=btn_key, type="primary"):
                             if can_use_report:
                                 with st.spinner("メールを送信中..."):
-                                    final_body = st.session_state[f"body_{student_id}"]
+                                    final_body = st.session_state[body_key]
                                     success, msg = send_email_report(target_email, email_subject, final_body)
                                     
                                 if success:
